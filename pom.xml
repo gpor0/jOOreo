@@ -9,6 +9,10 @@
     <name>jOOreo</name>
     <packaging>jar</packaging>
     <version>1.3.0</version>
+    <description>JOOq REst Oriented</description>
+    <url>https://github.com/gpor0/JOOREO</url>
+    <inceptionYear>2020</inceptionYear>
+
     <licenses>
         <license>
             <name>Apache License, Version 2.0</name>
@@ -17,9 +21,6 @@
         </license>
     </licenses>
 
-    <description>JOOq REst Oriented</description>
-    <url>https://github.com/gpor0/JOOREO</url>
-    <inceptionYear>2020</inceptionYear>
     <developers>
         <developer>
             <id>gpor0</id>
@@ -248,7 +249,7 @@
                     <plugin>
                         <groupId>org.sonatype.central</groupId>
                         <artifactId>central-publishing-maven-plugin</artifactId>
-                        <version>0.11.0</version>
+                        <version>0.12.0</version>
                         <extensions>true</extensions>
                         <configuration>
                             <publishingServerId>ossrh</publishingServerId>
