@@ -5,13 +5,13 @@ import com.github.gpor0.jooreo.RequestContextProxy;
 import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.TableRecord;
-import org.jooq.tools.Convert;
 
 import jakarta.enterprise.inject.spi.CDI;
 import java.sql.Timestamp;
 import java.util.Date;
 import java.util.UUID;
 
+import static com.github.gpor0.jooreo.Jooreo.convertInstant;
 import static com.github.gpor0.jooreo.Jooreo.getField;
 
 /**
@@ -26,7 +26,7 @@ public class AuditCreateFilter extends RandomUUIDCreateFilter {
 
         Field dcField = getField(r, "dc");
         if (dcField != null) {
-            r.setValue(dcField, Convert.convert(now, dcField.getType()));
+            r.setValue(dcField, convertInstant(dcField.getType(), now.toInstant()));
         }
         Field ucField = getField(r, "uc");
         if (ucField != null) {
@@ -34,7 +34,7 @@ public class AuditCreateFilter extends RandomUUIDCreateFilter {
         }
         Field dmField = getField(r, "dm");
         if (dmField != null) {
-            r.setValue(dmField, Convert.convert(now, dmField.getType()));
+            r.setValue(dmField, convertInstant(dmField.getType(), now.toInstant()));
         }
 
         Field umField = getField(r, "um");

@@ -10,7 +10,6 @@ import com.github.gpor0.jooreo.operations.FilterOperation;
 import org.jooq.Record;
 import org.jooq.*;
 import org.jooq.impl.DSL;
-import org.jooq.tools.Convert;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -18,8 +17,10 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.sql.Timestamp;
 import java.time.*;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -41,10 +42,12 @@ public class Jooreo {
 
     private static final String CHILD_ALIAS = "jooreo_child";
 
-    private static Object convertToFieldType(DataType dataType, String value) {
+    private static final Pattern EPOCH_MILLIS = Pattern.compile("-?\\d+");
+
+    static Object convertToFieldType(DataType dataType, String value) {
         final Class<?> type = dataType.getType();
-        if (dataType.isDateTime() || type == OffsetDateTime.class || type == OffsetTime.class || type == Instant.class) {
-            return convertEpochMillis(type, Long.parseLong(value.trim()));
+        if (dataType.isDateTime() || isTemporalType(type)) {
+            return convertTemporal(type, value.trim());
         } else if (type == UUID.class) {
             return UUID.fromString(value.trim());
         } else if (dataType.isInteger() && ("false".equals(value) || "true".equals(value))) {
@@ -55,32 +58,91 @@ public class Jooreo {
         return value;
     }
 
+    private static boolean isTemporalType(Class<?> type) {
+        return type == OffsetDateTime.class || type == OffsetTime.class || type == Instant.class
+                || type == LocalDate.class || type == LocalDateTime.class || type == LocalTime.class;
+    }
+
     /**
-     * Epoch millis are interpreted as an instant. Types without zone information are converted using the JVM default time zone,
-     * the same way audit filters write them.
+     * Supported formats:
+     * <ul>
+     *     <li>epoch millis, e.g. 1704067200000</li>
+     *     <li>ISO date time with offset or zone, e.g. 2024-01-01T10:15:30Z, 2024-01-01T10:15:30+01:00</li>
+     *     <li>ISO local date time, e.g. 2024-01-01T10:15:30</li>
+     *     <li>ISO local date (yyyy-MM-dd), e.g. 2024-01-01 - interpreted as start of day</li>
+     * </ul>
+     * Values without zone information are interpreted in the JVM default time zone.
      */
-    private static Object convertEpochMillis(Class<?> type, long millis) {
-        final Instant instant = Instant.ofEpochMilli(millis);
+    private static Object convertTemporal(Class<?> type, String value) {
+        if (EPOCH_MILLIS.matcher(value).matches()) {
+            return convertInstant(type, Instant.ofEpochMilli(Long.parseLong(value)));
+        }
+        if (value.indexOf('T') < 0) {
+            return convertLocal(type, LocalDate.parse(value).atStartOfDay());
+        }
+        try {
+            return convertZoned(type, ZonedDateTime.parse(value));
+        } catch (DateTimeParseException e) {
+            return convertLocal(type, LocalDateTime.parse(value));
+        }
+    }
+
+    private static Object convertZoned(Class<?> type, ZonedDateTime dateTime) {
+        if (type == OffsetDateTime.class) {
+            return dateTime.toOffsetDateTime();
+        } else if (type == OffsetTime.class) {
+            return dateTime.toOffsetDateTime().toOffsetTime();
+        } else if (type == ZonedDateTime.class) {
+            return dateTime;
+        }
+        return convertInstant(type, dateTime.toInstant());
+    }
+
+    private static Object convertLocal(Class<?> type, LocalDateTime dateTime) {
+        if (type == LocalDateTime.class) {
+            return dateTime;
+        } else if (type == LocalDate.class) {
+            return dateTime.toLocalDate();
+        } else if (type == LocalTime.class) {
+            return dateTime.toLocalTime();
+        } else if (type == Timestamp.class) {
+            return Timestamp.valueOf(dateTime);
+        } else if (type == java.sql.Date.class) {
+            return java.sql.Date.valueOf(dateTime.toLocalDate());
+        } else if (type == java.sql.Time.class) {
+            return java.sql.Time.valueOf(dateTime.toLocalTime());
+        }
+        return convertInstant(type, dateTime.atZone(ZoneId.systemDefault()).toInstant());
+    }
+
+    /**
+     * Converts instant to the given date/time type. Types without zone information use the JVM default time zone,
+     * zoned types use UTC.
+     *
+     * @throws IllegalArgumentException if type is not a supported date/time type
+     */
+    public static Object convertInstant(Class<?> type, Instant instant) {
         if (type == Instant.class) {
             return instant;
         } else if (type == OffsetDateTime.class) {
             return instant.atOffset(ZoneOffset.UTC);
         } else if (type == OffsetTime.class) {
             return instant.atOffset(ZoneOffset.UTC).toOffsetTime();
-        } else if (type == LocalDateTime.class) {
-            return LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
-        } else if (type == LocalDate.class) {
-            return LocalDate.ofInstant(instant, ZoneId.systemDefault());
-        } else if (type == LocalTime.class) {
-            return LocalTime.ofInstant(instant, ZoneId.systemDefault());
-        } else if (type == Timestamp.class) {
-            return new Timestamp(millis);
-        } else if (type == java.sql.Date.class) {
-            return java.sql.Date.valueOf(LocalDate.ofInstant(instant, ZoneId.systemDefault()));
-        } else if (type == java.sql.Time.class) {
-            return java.sql.Time.valueOf(LocalTime.ofInstant(instant, ZoneId.systemDefault()));
+        } else if (type == ZonedDateTime.class) {
+            return instant.atZone(ZoneOffset.UTC);
         }
-        return Convert.convert(new Timestamp(millis), type);
+        final LocalDateTime local = LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
+        if (type == LocalDateTime.class || type == LocalDate.class || type == LocalTime.class
+                || type == java.sql.Date.class || type == java.sql.Time.class) {
+            return convertLocal(type, local);
+        } else if (type == Timestamp.class) {
+            return Timestamp.from(instant);
+        } else if (type == java.util.Date.class) {
+            return java.util.Date.from(instant);
+        } else if (type == Long.class || type == long.class) {
+            return instant.toEpochMilli();
+        }
+        throw new IllegalArgumentException("Unsupported date/time type " + type.getName());
     }
 
     private static Object convertValue(Field<?> field, String fieldName, String value) {
