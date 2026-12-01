@@ -3,7 +3,7 @@
         xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
-                      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.8.xsd">
+                      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-5.0.xsd">
     <changeSet author="test" id="changelog-1.0">
         <createTable tableName="flight">
             <column name="id" type="UUID">
@@ -12,10 +12,10 @@
             <column name="code" type="VARCHAR">
                 <constraints nullable="false"/>
             </column>
-            <column name="uc" type="binary(16)">
+            <column name="uc" type="UUID">
                 <constraints nullable="false"/>
             </column>
-            <column name="um" type="binary(16)">
+            <column name="um" type="UUID">
                 <constraints nullable="false"/>
             </column>
             <column defaultValueComputed="current_timestamp()" name="dc" type="timestamp">
@@ -39,10 +39,10 @@
             <column name="code" type="VARCHAR">
                 <constraints nullable="false"/>
             </column>
-            <column name="uc" type="binary(16)">
+            <column name="uc" type="UUID">
                 <constraints nullable="false"/>
             </column>
-            <column name="um" type="binary(16)">
+            <column name="um" type="UUID">
                 <constraints nullable="false"/>
             </column>
             <column defaultValueComputed="current_timestamp()" name="dc" type="timestamp">
@@ -69,10 +69,10 @@
             <column name="seat" type="VARCHAR">
                 <constraints nullable="false"/>
             </column>
-            <column name="uc" type="binary(16)">
+            <column name="uc" type="UUID">
                 <constraints nullable="false"/>
             </column>
-            <column name="um" type="binary(16)">
+            <column name="um" type="UUID">
                 <constraints nullable="false"/>
             </column>
             <column defaultValueComputed="current_timestamp()" name="dc" type="timestamp">
@@ -96,10 +96,10 @@
             <column name="last_name" type="VARCHAR">
                 <constraints nullable="false"/>
             </column>
-            <column name="uc" type="binary(16)">
+            <column name="uc" type="UUID">
                 <constraints nullable="false"/>
             </column>
-            <column name="um" type="binary(16)">
+            <column name="um" type="UUID">
                 <constraints nullable="false"/>
             </column>
             <column defaultValueComputed="current_timestamp()" name="dc" type="timestamp">

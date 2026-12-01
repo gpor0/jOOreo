@@ -81,11 +81,11 @@ public class Jooreo {
                     case "IN":
                         return field.in(parseCollectionValue(field, strValue));
                     case "INIC":
-                        return DSL.lower((Field<String>) field).in(parseCollectionValue(field, strValue));
+                        return DSL.lower((Field<String>) field).in(toLowerCase(parseCollectionValue(field, strValue)));
                     case "NIN":
                         return field.notIn(parseCollectionValue(field, strValue));
                     case "NINIC":
-                        return DSL.lower((Field<String>) field).notIn(parseCollectionValue(field, strValue));
+                        return DSL.lower((Field<String>) field).notIn(toLowerCase(parseCollectionValue(field, strValue)));
                 }
             }
 
@@ -110,6 +110,16 @@ public class Jooreo {
                     return field.in(val);
                 case "NIN":
                     return field.notIn(val);
+                case "INIC":
+                    if (val instanceof Collection) {
+                        return DSL.lower((Field<String>) field).in(toLowerCase((Collection<?>) val));
+                    }
+                    break;
+                case "NINIC":
+                    if (val instanceof Collection) {
+                        return DSL.lower((Field<String>) field).notIn(toLowerCase((Collection<?>) val));
+                    }
+                    break;
 
             }
 
@@ -134,6 +144,10 @@ public class Jooreo {
         return strValue;
     }
 
+    private static List<?> toLowerCase(Collection<?> values) {
+        return values.stream().map(v -> v instanceof String ? ((String) v).toLowerCase() : v).collect(Collectors.toList());
+    }
+
     private static List<?> parseCollectionValue(Field<?> field, String strValue) {
 
         if (strValue == null) {
@@ -156,12 +170,17 @@ public class Jooreo {
      * @param dsl         reference to DSL
      * @param parentTable parent table
      * @param operations  array of parsed operations (filters)
-     * @return list of queries for exists sub selects
+     * NIN / NINIC child filters are translated to NOT EXISTS sub selects with positive IN / INIC condition, so parent rows
+     * without any child relation (or with child values that are null) are returned as well.
+     * Example flights.seat:NIN:[76A,76B] translates to: not exists (select 1 from reservation_flight where seat in ('76A','76B') and
+     * reservation_flight.reservation_id = reservation.id)
+     *
+     * @return list of exists / not exists conditions
      */
-    public static <R extends TableRecord> List<SelectConditionStep<Record1<Integer>>> getExistConditions(Class<?> clazz,
-                                                                                                         DSLContext dsl,
-                                                                                                         Table<? extends org.jooq.Record> parentTable,
-                                                                                                         DataOperation[] operations) {
+    public static <R extends TableRecord> List<Condition> getExistConditions(Class<?> clazz,
+                                                                            DSLContext dsl,
+                                                                            Table<? extends org.jooq.Record> parentTable,
+                                                                            DataOperation[] operations) {
         if (clazz != null && !CLASS_TABLE_MAP.containsKey(clazz)) {
             try {
                 final Constructor<TableRecord> constructor = (Constructor<TableRecord>) clazz.getConstructor();
@@ -209,7 +228,16 @@ public class Jooreo {
                                 joinField.childTable = CLASS_TABLE_MAP.get(childClass);
                                 joinField.parentClassField = f;
 
-                                return new AbstractMap.SimpleEntry<>(joinField, Jooreo.buildCondition(joinField.childTable, op));
+                                final FilterOperation filterOp = (FilterOperation) op;
+                                final String operation = filterOp.getOperation() == null ? null : filterOp.getOperation().toUpperCase();
+                                DataOperation childOp = op;
+                                if ("NIN".equals(operation) || "NINIC".equals(operation)) {
+                                    //each negated filter needs its own NOT EXISTS sub select
+                                    joinField.negatedOperation = op;
+                                    childOp = new FilterOperation(filterOp.getField(), operation.substring(1), filterOp.getValue());
+                                }
+
+                                return new AbstractMap.SimpleEntry<>(joinField, Jooreo.buildCondition(joinField.childTable, childOp));
                             }
                         }
                     }
@@ -253,7 +281,9 @@ public class Jooreo {
                         primaryKey = parentTable.getPrimaryKey().getFields().get(0);
                     }
 
-                    return dsl.selectOne().from(childTable).where(childTableConditions).and(fkTableField.eq(primaryKey));
+                    SelectConditionStep<Record1<Integer>> subSelect =
+                            dsl.selectOne().from(childTable).where(childTableConditions).and(fkTableField.eq(primaryKey));
+                    return joinField.negatedOperation != null ? DSL.notExists(subSelect) : DSL.exists(subSelect);
                 }).collect(Collectors.toList());
     }
 
@@ -278,18 +308,20 @@ public class Jooreo {
     private static class JoinField {
         public java.lang.reflect.Field parentClassField;
         public Table childTable;
+        public DataOperation negatedOperation;
 
         @Override
         public boolean equals(Object o) {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             JoinField joinField = (JoinField) o;
-            return Objects.equals(parentClassField, joinField.parentClassField) && Objects.equals(childTable, joinField.childTable);
+            return Objects.equals(parentClassField, joinField.parentClassField) && Objects.equals(childTable, joinField.childTable)
+                    && negatedOperation == joinField.negatedOperation;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(parentClassField, childTable);
+            return Objects.hash(parentClassField, childTable, negatedOperation == null ? 0 : System.identityHashCode(negatedOperation));
         }
     }
 

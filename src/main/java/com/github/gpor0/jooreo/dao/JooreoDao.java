@@ -119,7 +119,7 @@ public abstract class JooreoDao<R extends TableRecord> {
         }
 
         List<Condition> filterBy = getFilterFields(ops);
-        List<SelectConditionStep<Record1<Integer>>> existsConditions = Jooreo.getExistConditions(clazz, dsl, table, ops);
+        List<Condition> existsConditions = Jooreo.getExistConditions(clazz, dsl, table, ops);
         List<SortField<?>> orderBy = getSortFields(ops);
 
         Field<Integer> deletedField =
@@ -140,9 +140,7 @@ public abstract class JooreoDao<R extends TableRecord> {
             conditions.addAll(filterBy);
         }
 
-        for (SelectConditionStep<Record1<Integer>> existsCondition : existsConditions) {
-            conditions.add(DSL.exists(existsCondition));
-        }
+        conditions.addAll(existsConditions);
 
         long count = dsl.fetchCount(table, conditions);
 
