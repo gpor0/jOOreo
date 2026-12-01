@@ -28,7 +28,7 @@ public class ShallowDeleteFilter extends OnUpdateDefaultFilter implements Jooreo
 
         Field dmField = getField(r, "dm");
         if (dmField != null) {
-            r.setValue(dmField, Convert.convert(now, Timestamp.class));
+            r.setValue(dmField, Convert.convert(now, dmField.getType()));
         }
 
         Field umField = getField(r, "um");

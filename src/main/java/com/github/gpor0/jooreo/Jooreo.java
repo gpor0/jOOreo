@@ -10,12 +10,14 @@ import com.github.gpor0.jooreo.operations.FilterOperation;
 import org.jooq.Record;
 import org.jooq.*;
 import org.jooq.impl.DSL;
+import org.jooq.tools.Convert;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.sql.Timestamp;
+import java.time.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -28,11 +30,23 @@ public class Jooreo {
 
     private static final Map<Class, Table> CLASS_TABLE_MAP = new ConcurrentHashMap<>();
 
+    /**
+     * Negative child filters are executed as NOT EXISTS with the matching positive operation.
+     */
+    private static final Map<String, String> NEGATED_CHILD_OPERATIONS = Map.of(
+            "NIN", "IN",
+            "NINIC", "INIC",
+            "NEQ", "EQ",
+            "NEQIC", "EQIC");
+
+    private static final String CHILD_ALIAS = "jooreo_child";
+
     private static Object convertToFieldType(DataType dataType, String value) {
-        if (dataType.isDateTime()) {
-            return new Timestamp(Long.parseLong(value)).toLocalDateTime();
-        } else if (dataType.getType() == UUID.class) {
-            return UUID.fromString(value);
+        final Class<?> type = dataType.getType();
+        if (dataType.isDateTime() || type == OffsetDateTime.class || type == OffsetTime.class || type == Instant.class) {
+            return convertEpochMillis(type, Long.parseLong(value.trim()));
+        } else if (type == UUID.class) {
+            return UUID.fromString(value.trim());
         } else if (dataType.isInteger() && ("false".equals(value) || "true".equals(value))) {
             return Boolean.valueOf(value) ? 1 : 0;
         }
@@ -41,59 +55,146 @@ public class Jooreo {
         return value;
     }
 
+    /**
+     * Epoch millis are interpreted as an instant. Types without zone information are converted using the JVM default time zone,
+     * the same way audit filters write them.
+     */
+    private static Object convertEpochMillis(Class<?> type, long millis) {
+        final Instant instant = Instant.ofEpochMilli(millis);
+        if (type == Instant.class) {
+            return instant;
+        } else if (type == OffsetDateTime.class) {
+            return instant.atOffset(ZoneOffset.UTC);
+        } else if (type == OffsetTime.class) {
+            return instant.atOffset(ZoneOffset.UTC).toOffsetTime();
+        } else if (type == LocalDateTime.class) {
+            return LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
+        } else if (type == LocalDate.class) {
+            return LocalDate.ofInstant(instant, ZoneId.systemDefault());
+        } else if (type == LocalTime.class) {
+            return LocalTime.ofInstant(instant, ZoneId.systemDefault());
+        } else if (type == Timestamp.class) {
+            return new Timestamp(millis);
+        } else if (type == java.sql.Date.class) {
+            return java.sql.Date.valueOf(LocalDate.ofInstant(instant, ZoneId.systemDefault()));
+        } else if (type == java.sql.Time.class) {
+            return java.sql.Time.valueOf(LocalTime.ofInstant(instant, ZoneId.systemDefault()));
+        }
+        return Convert.convert(new Timestamp(millis), type);
+    }
+
+    private static Object convertValue(Field<?> field, String fieldName, String value) {
+        try {
+            return convertToFieldType(field.getDataType(), value);
+        } catch (RuntimeException e) {
+            throw new ParameterSyntaxException(fieldName, value);
+        }
+    }
+
+    /**
+     * Parses list value in format [a,b,c]. Items are trimmed, [] is an empty list.
+     */
+    private static List<Object> listValue(Field<?> field, String fieldName, Object rawValue, boolean ignoreCase) {
+        final List<?> items;
+        if (rawValue instanceof Collection) {
+            items = new ArrayList<>((Collection<?>) rawValue);
+        } else if (rawValue instanceof String) {
+            final String strValue = ((String) rawValue).trim();
+            if (!strValue.startsWith("[") || !strValue.endsWith("]")) {
+                throw new ParameterSyntaxException(fieldName, rawValue);
+            }
+            final String inner = strValue.substring(1, strValue.length() - 1).trim();
+            items = inner.isEmpty() ? Collections.emptyList() : Stream.of(inner.split(",", -1)).map(String::trim).collect(Collectors.toList());
+        } else {
+            throw new ParameterSyntaxException(fieldName, rawValue);
+        }
+
+        return items.stream().map(item -> {
+            if (ignoreCase) {
+                return item == null ? null : item.toString().toLowerCase(Locale.ROOT);
+            }
+            return item instanceof String ? convertValue(field, fieldName, (String) item) : item;
+        }).collect(Collectors.toList());
+    }
+
+    private static Field<String> lowerCase(Field<?> field) {
+        return DSL.lower(field.getType() == String.class ? (Field<String>) field : field.cast(String.class));
+    }
+
+    /**
+     * Negative filters also match rows where the value is not set.
+     */
+    private static Condition orNull(Field<?> field, Condition condition) {
+        return condition.or(field.isNull());
+    }
+
+    private static Optional<Field<?>> findField(Table<?> table, String name) {
+        return table.fieldStream().filter(column -> column.getName().equalsIgnoreCase(name)).findFirst();
+    }
+
     public static final <R extends TableRecord> Condition buildCondition(Table<? extends org.jooq.Record> table, DataOperation op) {
-        {
-            String fieldNameStr = ((FilterOperation) op).getField();
+        final FilterOperation filter = (FilterOperation) op;
+        String fieldNameStr = filter.getField();
 
-            if (fieldNameStr.contains(".")) {
-                String[] split = fieldNameStr.split("\\.");
-                fieldNameStr = split[split.length - 1];
-            }
+        if (fieldNameStr == null || fieldNameStr.isBlank()) {
+            throw new ParameterSyntaxException("filter", filter.getValue());
+        }
 
-            String fieldName = camelToSnake(fieldNameStr);
+        if (fieldNameStr.contains(".")) {
+            String[] split = fieldNameStr.split("\\.");
+            fieldNameStr = split[split.length - 1];
+        }
 
-            Field field = table.fieldStream().filter(column -> column.getName().equalsIgnoreCase(fieldName)).findFirst().orElseThrow(() -> new UnsupportedParameterException(fieldName));
+        final String fieldName = camelToSnake(fieldNameStr);
+        final Field field = findField(table, fieldName).orElseThrow(() -> new UnsupportedParameterException(fieldName));
+        final Object rawValue = filter.getValue();
 
-            Object val = ((FilterOperation) op).getValue();
-            if (val != null && val instanceof String) {
-                final DataType dataType = field.getDataType();
-                String strVal = (String) val;
-                if (strVal.startsWith("[") && strVal.endsWith("]")) {
-                    val = Stream.of(strVal.substring(1, strVal.length() - 1).split(",")).map(v -> convertToFieldType(dataType, v)).collect(Collectors.toList());
-                } else {
-                    val = convertToFieldType(dataType, strVal);
-                }
-            }
+        if (filter.getOperation() == null) {
+            throw new ParameterSyntaxException(fieldName, rawValue);
+        }
+        final String operation = filter.getOperation().toUpperCase(Locale.ROOT);
 
-            String operation = ((FilterOperation) op).getOperation().toUpperCase();
+        switch (operation) {
+            case "ISNULL":
+                return field.isNull();
+            case "ISNOTNULL":
+                return field.isNotNull();
+            case "IN":
+                return field.in(listValue(field, fieldName, rawValue, false));
+            case "NIN":
+                return orNull(field, field.notIn(listValue(field, fieldName, rawValue, false)));
+            case "INIC":
+                return lowerCase(field).in(listValue(field, fieldName, rawValue, true));
+            case "NINIC":
+                return orNull(field, lowerCase(field).notIn(listValue(field, fieldName, rawValue, true)));
+        }
 
-            if (val instanceof String) {
-                String strValue = Objects.toString(val, null);
-                switch (operation) {
-                    case "LIKE":
-                        return field.like(strValue.replace("*", "%"));
-                    case "LIKEIC":
-                        return field.likeIgnoreCase(strValue.replace("*", "%"));
-                    case "NEQIC":
-                        return field.notEqualIgnoreCase(strValue);
-                    case "EQIC":
-                        return field.equalIgnoreCase(strValue);
-                    case "IN":
-                        return field.in(parseCollectionValue(field, strValue));
-                    case "INIC":
-                        return DSL.lower((Field<String>) field).in(toLowerCase(parseCollectionValue(field, strValue)));
-                    case "NIN":
-                        return field.notIn(parseCollectionValue(field, strValue));
-                    case "NINIC":
-                        return DSL.lower((Field<String>) field).notIn(toLowerCase(parseCollectionValue(field, strValue)));
-                }
-            }
+        final Object val = rawValue instanceof String ? convertValue(field, fieldName, (String) rawValue) : rawValue;
 
+        if (val instanceof String) {
+            String strValue = (String) val;
             switch (operation) {
-                case "EQ":
-                    return field.equal(val);
-                case "NEQ":
-                    return field.notEqual(val);
+                case "LIKE":
+                    return field.like(strValue.replace("*", "%"));
+                case "LIKEIC":
+                    return field.likeIgnoreCase(strValue.replace("*", "%"));
+                case "NEQIC":
+                    return orNull(field, field.notEqualIgnoreCase(strValue));
+                case "EQIC":
+                    return field.equalIgnoreCase(strValue);
+            }
+        }
+
+        switch (operation) {
+            case "EQ":
+                return field.equal(val);
+            case "NEQ":
+                // NEQ null is rendered by jOOQ as IS NOT NULL
+                return val == null ? field.notEqual(val) : orNull(field, field.notEqual(val));
+        }
+
+        if (val != null) {
+            switch (operation) {
                 case "GT":
                     return field.greaterThan(val);
                 case "GTE":
@@ -102,189 +203,174 @@ public class Jooreo {
                     return field.lessThan(val);
                 case "LTE":
                     return field.lessOrEqual(val);
-                case "ISNULL":
-                    return field.isNull();
-                case "ISNOTNULL":
-                    return field.isNotNull();
-                case "IN":
-                    return field.in(val);
-                case "NIN":
-                    return field.notIn(val);
-                case "INIC":
-                    if (val instanceof Collection) {
-                        return DSL.lower((Field<String>) field).in(toLowerCase((Collection<?>) val));
-                    }
-                    break;
-                case "NINIC":
-                    if (val instanceof Collection) {
-                        return DSL.lower((Field<String>) field).notIn(toLowerCase((Collection<?>) val));
-                    }
-                    break;
-
             }
-
-            throw new ParameterSyntaxException(fieldName, val.toString());
-        }
-    }
-
-    private static Object parseFieldValue(Field<?> field, String strValue) {
-
-        if (strValue == null) {
-            return null;
         }
 
-        Class<?> type = field.getType();
-
-        if (type == Integer.class) {
-            return Integer.valueOf(strValue);
-        } else if (type == java.sql.Date.class) {
-            return new java.sql.Date(Long.parseLong(strValue));
-        }
-
-        return strValue;
-    }
-
-    private static List<?> toLowerCase(Collection<?> values) {
-        return values.stream().map(v -> v instanceof String ? ((String) v).toLowerCase() : v).collect(Collectors.toList());
-    }
-
-    private static List<?> parseCollectionValue(Field<?> field, String strValue) {
-
-        if (strValue == null) {
-            return null;
-        }
-
-        if (!strValue.contains("[") || !strValue.contains("]")) {
-            throw new ParameterSyntaxException(field.getName(), strValue);
-        }
-
-        return Stream.of(strValue.replace("]", "").replace("[", "").split(",")).map(v -> parseFieldValue(field, v)).collect(Collectors.toList());
+        throw new ParameterSyntaxException(fieldName, rawValue);
     }
 
     /**
-     * This class generates list of sub-selects from list of parent operations.
+     * Soft delete condition for tables with deleted (integer) or is_deleted (boolean) column.
+     *
+     * @param table table to check
+     * @return condition matching rows that are not deleted, empty if table does not support soft delete
+     */
+    public static Optional<Condition> notDeletedCondition(Table<?> table) {
+        Optional<Field<?>> deletedField = table.fieldStream().filter(column -> column.getName().equalsIgnoreCase("deleted")).findFirst();
+        if (deletedField.isPresent()) {
+            return Optional.of(((Field<Integer>) deletedField.get()).eq(0));
+        }
+        return table.fieldStream().filter(column -> column.getName().equalsIgnoreCase("is_deleted")).findFirst()
+                .map(f -> ((Field<Boolean>) f).eq(false));
+    }
+
+    private static Table getTable(Class<?> recordClass, FilterOperation op) {
+        Table table = CLASS_TABLE_MAP.get(recordClass);
+        if (table != null) {
+            return table;
+        }
+        try {
+            final Constructor<?> constructor = recordClass.getConstructor();
+            final TableRecord tableRecord = (TableRecord) constructor.newInstance();
+            CLASS_TABLE_MAP.putIfAbsent(recordClass, tableRecord.getTable());
+            return tableRecord.getTable();
+        } catch (NoSuchMethodException | InstantiationException | IllegalAccessException | InvocationTargetException |
+                 ClassCastException e) {
+            throw new UnsupportedParameterException(op.getField(), op.getValue());
+        }
+    }
+
+    private static Optional<java.lang.reflect.Field> findRelationField(Class<?> clazz, String name) {
+        for (Class<?> c = clazz; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (f.getName().equals(name) && (f.getAnnotation(OneToMany.class) != null || f.getAnnotation(ManyToOne.class) != null)) {
+                    return Optional.of(f);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Class<?> relationClass(java.lang.reflect.Field f) {
+        Type genericType = f.getGenericType();
+        if (genericType instanceof ParameterizedType) {
+            return (Class<?>) ((ParameterizedType) genericType).getActualTypeArguments()[0];
+        }
+        return f.getType();
+    }
+
+    /**
+     * Builds join condition between parent table and aliased child table. Relation direction is defined by annotation:
+     * {@link OneToMany} - child references parent, {@link ManyToOne} - parent references child.
+     */
+    private static Condition joinCondition(Table<?> parentTable, Table<?> childTable, Table<?> childAlias, java.lang.reflect.Field relation) {
+        final OneToMany otm = relation.getAnnotation(OneToMany.class);
+        final boolean childHoldsFk = otm != null;
+        final String fkColumn = childHoldsFk ? otm.childField() : relation.getAnnotation(ManyToOne.class).field();
+
+        // table holding foreign key and referenced table
+        final Table<?> fkTable = childHoldsFk ? childTable : parentTable;
+        final Table<?> fkTableInQuery = childHoldsFk ? childAlias : parentTable;
+        final Table<?> keyTable = childHoldsFk ? parentTable : childTable;
+        final Table<?> keyTableInQuery = childHoldsFk ? parentTable : childAlias;
+
+        final List<ForeignKey<?, ?>> references = ((List<ForeignKey<?, ?>>) (List) keyTable.getReferencesFrom(fkTable)).stream()
+                .filter(fk -> fkColumn == null || fkColumn.isEmpty()
+                        || fk.getFields().size() == 1 && fk.getFields().get(0).getName().equalsIgnoreCase(fkColumn))
+                .collect(Collectors.toList());
+
+        if (references.size() > 1) {
+            throw new IllegalStateException("Ambiguous relation " + relation.getName() + " between " + parentTable.getName() + " and "
+                    + childTable.getName() + ". Specify foreign key column on relation annotation.");
+        }
+
+        if (references.size() == 1) {
+            final ForeignKey<?, ?> fk = references.get(0);
+            final List<? extends TableField<?, ?>> fkFields = fk.getFields();
+            final List<? extends TableField<?, ?>> keyFields = fk.getKey().getFields();
+            Condition condition = DSL.noCondition();
+            for (int i = 0; i < fkFields.size(); i++) {
+                Field fkField = findField(fkTableInQuery, fkFields.get(i).getName()).orElseThrow();
+                Field keyField = findField(keyTableInQuery, keyFields.get(i).getName()).orElseThrow();
+                condition = condition.and(fkField.eq(keyField));
+            }
+            return condition;
+        }
+
+        // no foreign key metadata - fallback to annotation column and primary key
+        final UniqueKey<?> primaryKey = keyTable.getPrimaryKey();
+        if (fkColumn != null && !fkColumn.isEmpty() && primaryKey != null && primaryKey.getFields().size() == 1) {
+            Optional<Field<?>> fkField = findField(fkTableInQuery, fkColumn);
+            Optional<Field<?>> keyField = findField(keyTableInQuery, primaryKey.getFields().get(0).getName());
+            if (fkField.isPresent() && keyField.isPresent()) {
+                return ((Field) fkField.get()).eq(keyField.get());
+            }
+        }
+
+        throw new IllegalStateException("Unable to build required filter for parent " + parentTable.getName() + " and field " + relation.getName());
+    }
+
+    /**
+     * Generates list of exists conditions from child filters (relation.field).
      * <p>
-     * Example roles.role:EQ:employee filter object translates to: select 1 from user_role where role='employee' and user_role.id = user.id
+     * Example roles.role:EQ:employee filter object translates to: exists (select 1 from user_role where role='employee' and user_role.user_id = user.id)
+     * <p>
+     * Negative filters (NEQ, NEQIC, NIN, NINIC) are translated to NOT EXISTS sub selects with positive condition, so parent rows
+     * without any child relation (or with child values that are null) are returned as well.
+     * Example flights.seat:NIN:[76A,76B] translates to: not exists (select 1 from reservation_flight where seat in ('76A','76B') and
+     * reservation_flight.reservation_id = reservation.id)
+     * <p>
+     * Soft deleted child rows are ignored.
      *
      * @param clazz       parent object class
      * @param dsl         reference to DSL
      * @param parentTable parent table
      * @param operations  array of parsed operations (filters)
-     * NIN / NINIC child filters are translated to NOT EXISTS sub selects with positive IN / INIC condition, so parent rows
-     * without any child relation (or with child values that are null) are returned as well.
-     * Example flights.seat:NIN:[76A,76B] translates to: not exists (select 1 from reservation_flight where seat in ('76A','76B') and
-     * reservation_flight.reservation_id = reservation.id)
-     *
      * @return list of exists / not exists conditions
+     * @throws UnsupportedParameterException if child filter does not match any relation or is nested more than one level
      */
     public static <R extends TableRecord> List<Condition> getExistConditions(Class<?> clazz,
                                                                             DSLContext dsl,
                                                                             Table<? extends org.jooq.Record> parentTable,
                                                                             DataOperation[] operations) {
-        if (clazz != null && !CLASS_TABLE_MAP.containsKey(clazz)) {
-            try {
-                final Constructor<TableRecord> constructor = (Constructor<TableRecord>) clazz.getConstructor();
-                final TableRecord tableRecord = constructor.newInstance();
-                CLASS_TABLE_MAP.putIfAbsent(clazz, tableRecord.getTable());
-            } catch (NoSuchMethodException | InstantiationException | IllegalAccessException |
-                     InvocationTargetException e) {
+        final List<FilterOperation> childOperations = Stream.of(operations)
+                .filter(operation -> operation != null && operation.getClass() == FilterOperation.class)
+                .map(FilterOperation.class::cast)
+                .filter(op -> op.getField() != null && op.getField().contains("."))
+                .collect(Collectors.toList());
+
+        final Map<ChildQuery, List<Condition>> childConditions = new LinkedHashMap<>();
+
+        for (FilterOperation op : childOperations) {
+            final String[] childFieldSplit = op.getField().split("\\.", -1);
+            if (clazz == null || childFieldSplit.length != 2 || childFieldSplit[0].isEmpty() || childFieldSplit[1].isEmpty()) {
+                throw new UnsupportedParameterException(op.getField(), op.getValue());
             }
+
+            final java.lang.reflect.Field relation = findRelationField(clazz, childFieldSplit[0])
+                    .orElseThrow(() -> new UnsupportedParameterException(op.getField(), op.getValue()));
+            final Table childTable = getTable(relationClass(relation), op);
+
+            final String operation = op.getOperation() == null ? null : op.getOperation().toUpperCase(Locale.ROOT);
+            final String positiveOperation = operation == null ? null : NEGATED_CHILD_OPERATIONS.get(operation);
+            //NEQ null means IS NOT NULL, keep it as exists condition
+            final boolean negated = positiveOperation != null && op.getValue() != null;
+
+            final ChildQuery childQuery = new ChildQuery(relation, childTable, negated ? op : null);
+            final FilterOperation childOp = negated ? new FilterOperation(op.getField(), positiveOperation, op.getValue()) : op;
+
+            childConditions.computeIfAbsent(childQuery, k -> new ArrayList<>()).add(buildCondition(childQuery.childAlias, childOp));
         }
 
-        return Stream.of(operations)
-                .filter(operation -> operation != null && operation.getClass() == FilterOperation.class)
-                .filter(op -> {
-                    String fieldName = ((FilterOperation) op).getField();
-                    return fieldName.split("\\.").length == 2;
-                })
-                .map(op -> {
-                    String fieldName = ((FilterOperation) op).getField();
-                    String[] childFieldSplit = fieldName.split("\\.");
-                    String childObjName = childFieldSplit[0];
+        return childConditions.entrySet().stream().map(e -> {
+            final ChildQuery childQuery = e.getKey();
+            final List<Condition> conditions = new ArrayList<>(e.getValue());
+            conditions.add(joinCondition(parentTable, childQuery.childTable, childQuery.childAlias, childQuery.relation));
+            notDeletedCondition(childQuery.childAlias).ifPresent(conditions::add);
 
-                    for (java.lang.reflect.Field f : clazz.getDeclaredFields()) {
-                        if (f.getAnnotation(OneToMany.class) != null || f.getAnnotation(ManyToOne.class) != null) {
-                            if (f.getName().equals(childObjName)) {
-                                Type genericReturnType = f.getAnnotatedType().getType();
-                                Class<TableRecord> childClass;
-                                if (genericReturnType instanceof ParameterizedType) {
-                                    childClass = ((Class<TableRecord>) ((ParameterizedType) genericReturnType).getActualTypeArguments()[0]);
-                                } else {
-                                    childClass = (Class<TableRecord>) genericReturnType;
-                                }
-                                //cache
-                                if (!CLASS_TABLE_MAP.containsKey(childClass)) {
-                                    try {
-                                        Constructor<TableRecord> constructor = childClass.getConstructor();
-                                        TableRecord tableRecord = constructor.newInstance();
-                                        CLASS_TABLE_MAP.putIfAbsent(childClass, tableRecord.getTable());
-                                    } catch (NoSuchMethodException | InstantiationException | IllegalAccessException |
-                                             InvocationTargetException e) {
-                                        throw new UnsupportedParameterException(fieldName, ((FilterOperation) op).getValue());
-                                    }
-                                }
-
-                                final JoinField joinField = new JoinField();
-                                joinField.childTable = CLASS_TABLE_MAP.get(childClass);
-                                joinField.parentClassField = f;
-
-                                final FilterOperation filterOp = (FilterOperation) op;
-                                final String operation = filterOp.getOperation() == null ? null : filterOp.getOperation().toUpperCase();
-                                DataOperation childOp = op;
-                                if ("NIN".equals(operation) || "NINIC".equals(operation)) {
-                                    //each negated filter needs its own NOT EXISTS sub select
-                                    joinField.negatedOperation = op;
-                                    childOp = new FilterOperation(filterOp.getField(), operation.substring(1), filterOp.getValue());
-                                }
-
-                                return new AbstractMap.SimpleEntry<>(joinField, Jooreo.buildCondition(joinField.childTable, childOp));
-                            }
-                        }
-                    }
-
-                    return null;
-                }).filter(Objects::nonNull).collect(Collectors.groupingBy(AbstractMap.SimpleEntry::getKey)).entrySet().stream().map(e -> {
-                    JoinField joinField = e.getKey();
-                    Table childTable = joinField.childTable;
-                    List<Condition> childTableConditions = e.getValue().stream().map(AbstractMap.SimpleEntry::getValue).collect(Collectors.toList());
-                    List<ForeignKey<Record, R>> references = parentTable.getReferencesFrom(childTable);
-                    Field fkTableField = null;
-                    Field primaryKey;
-                    if (references.isEmpty()) {
-                        primaryKey = (Field) childTable.getPrimaryKey().getFields().get(0);
-                        references = childTable.getReferencesFrom(parentTable);
-                        if (!references.isEmpty()) {
-                            ForeignKey<Record, R> recordFk = references.get(0);
-                            fkTableField = recordFk.getFields().get(0);
-                        } else {
-                            java.lang.reflect.Field f = joinField.parentClassField;
-                            Class parentTableClass = CLASS_TABLE_MAP.entrySet().stream().filter(en -> en.getValue().equals(parentTable)).map(en -> en.getKey()).findFirst().orElse(null);
-                            if (parentTableClass == null) {
-                                throw new UnsupportedParameterException("filter", f.getName(), "null");
-                            }
-                            ManyToOne mto = f.getAnnotation(ManyToOne.class);
-                            if (mto != null && mto.field() != null && !mto.field().isEmpty()) {
-                                fkTableField = parentTable.field(mto.field());
-                            }
-                            OneToMany otm = f.getAnnotation(OneToMany.class);
-                            if (otm != null && otm.childField() != null && !otm.childField().isEmpty()) {
-                                primaryKey = parentTable.getPrimaryKey().getFields().get(0);
-                                fkTableField = childTable.field(otm.childField());
-                            }
-                            if (fkTableField == null) {
-                                throw new RuntimeException("Unable to build required filter for parent " + parentTable.getName() + " and field " + f.getName());
-                            }
-                        }
-                    } else {
-                        ForeignKey<Record, R> recordFk = references.get(0);
-                        fkTableField = recordFk.getFields().get(0);
-                        primaryKey = parentTable.getPrimaryKey().getFields().get(0);
-                    }
-
-                    SelectConditionStep<Record1<Integer>> subSelect =
-                            dsl.selectOne().from(childTable).where(childTableConditions).and(fkTableField.eq(primaryKey));
-                    return joinField.negatedOperation != null ? DSL.notExists(subSelect) : DSL.exists(subSelect);
-                }).collect(Collectors.toList());
+            SelectConditionStep<Record1<Integer>> subSelect = dsl.selectOne().from(childQuery.childAlias).where(conditions);
+            return childQuery.negatedOperation != null ? DSL.notExists(subSelect) : DSL.exists(subSelect);
+        }).collect(Collectors.toList());
     }
 
     public static Field getField(org.jooq.Record r, String fieldName) {
@@ -305,23 +391,35 @@ public class Jooreo {
         return str == null ? null : str.replaceAll("(?<!^|_|[A-Z])([A-Z])", "_$1").toLowerCase();
     }
 
-    private static class JoinField {
-        public java.lang.reflect.Field parentClassField;
-        public Table childTable;
-        public DataOperation negatedOperation;
+    /**
+     * Sub select key. Positive filters on the same relation share one EXISTS sub select, each negated filter gets its own.
+     */
+    private static class ChildQuery {
+        final java.lang.reflect.Field relation;
+        final Table childTable;
+        final Table childAlias;
+        final DataOperation negatedOperation;
+
+        ChildQuery(java.lang.reflect.Field relation, Table childTable, DataOperation negatedOperation) {
+            this.relation = relation;
+            this.childTable = childTable;
+            // alias is required for self referencing relations
+            this.childAlias = childTable.as(CHILD_ALIAS);
+            this.negatedOperation = negatedOperation;
+        }
 
         @Override
         public boolean equals(Object o) {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
-            JoinField joinField = (JoinField) o;
-            return Objects.equals(parentClassField, joinField.parentClassField) && Objects.equals(childTable, joinField.childTable)
-                    && negatedOperation == joinField.negatedOperation;
+            ChildQuery that = (ChildQuery) o;
+            return Objects.equals(relation, that.relation) && Objects.equals(childTable, that.childTable)
+                    && negatedOperation == that.negatedOperation;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(parentClassField, childTable, negatedOperation == null ? 0 : System.identityHashCode(negatedOperation));
+            return Objects.hash(relation, childTable, negatedOperation == null ? 0 : System.identityHashCode(negatedOperation));
         }
     }
 

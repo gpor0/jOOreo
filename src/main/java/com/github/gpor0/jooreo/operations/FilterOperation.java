@@ -18,9 +18,14 @@ public class FilterOperation implements DataOperation {
     }
 
     public static FilterOperation parse(String filter) {
-        String[] filterStr = filter.split(":");
+        if (filter == null) {
+            throw new ParameterSyntaxException("filter", null);
+        }
 
-        if (filterStr.length < 2 || filterStr.length > 3) {
+        // value may contain ':' characters
+        String[] filterStr = filter.split(":", 3);
+
+        if (filterStr.length < 2) {
             throw new ParameterSyntaxException("filter", filter);
         }
 

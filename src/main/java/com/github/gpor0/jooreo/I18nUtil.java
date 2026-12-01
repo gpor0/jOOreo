@@ -4,13 +4,9 @@ import org.jooq.Field;
 import org.jooq.Table;
 import org.jooq.impl.DSL;
 
-import java.util.Arrays;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 public class I18nUtil {
 
@@ -25,14 +21,22 @@ public class I18nUtil {
         Table b = baseTable.as("b");
         Table t = i18nTable.as("t");
 
-        Field<?>[] bFields = b.fields();
+        // keep column order deterministic: base table columns first (translated where available), then translation only columns
+        Map<String, Field<?>> translated = Arrays.stream(t.fields()).filter(f -> !commonProps.contains(f.getName()))
+                .collect(Collectors.toMap(Field::getName, Function.identity(), (a, c) -> a, LinkedHashMap::new));
 
-        Field<?>[] tFields = t.fields();
-        Map<String, Field<?>> fieldSet =
-                Arrays.stream(tFields).filter(f -> !commonProps.contains(f.getName())).collect(Collectors.toMap(f -> f.getName(), Function.identity()));
-
-        Set<Field> fields = Stream.concat(Arrays.stream(bFields).filter(f -> !fieldSet.containsKey(f.getName())),
-                fieldSet.values().stream().map(tr -> DSL.nvl(tr, (Field<?>) b.field(tr.getName())).as(tr.getName()))).collect(Collectors.toSet());
+        List<Field<?>> fields = new ArrayList<>();
+        for (Field<?> baseField : b.fields()) {
+            Field<?> tr = translated.remove(baseField.getName());
+            if (tr == null) {
+                fields.add(baseField);
+            } else {
+                Field<Object> translatedField = (Field<Object>) tr;
+                Field<Object> fallbackField = (Field<Object>) baseField;
+                fields.add(DSL.coalesce(translatedField, fallbackField).as(baseField.getName()));
+            }
+        }
+        fields.addAll(translated.values());
 
         return DSL.select(fields).from(b)
                 .leftOuterJoin(t).on(b.field("id", UUID.class).eq(t.field("id", UUID.class)).and(t.field("language", String.class).eq(language))).asTable(baseTable.getName());

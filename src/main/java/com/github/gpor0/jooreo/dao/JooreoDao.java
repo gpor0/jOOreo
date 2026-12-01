@@ -91,9 +91,11 @@ public abstract class JooreoDao<R extends TableRecord> {
 
     public Queried<R> getAll() {
         SelectWhereStep<? extends org.jooq.Record> customSelect = customSelect();
-        int count = customSelect == null ? dsl.fetchCount(table()) : dsl.fetchCount(customSelect);
+        SelectWhereStep<? extends org.jooq.Record> select = customSelect == null ? dsl.selectFrom(table()) : customSelect;
 
-        Select<? extends org.jooq.Record> select = customSelect == null ? dsl.selectFrom(table()) : customSelect;
+        Jooreo.notDeletedCondition(table()).ifPresent(select::where);
+
+        int count = dsl.fetchCount(select);
         Stream<R> ts = select.fetch(toRecord()).stream();
 
         return Queried.result(Long.valueOf(count), ts);
@@ -118,35 +120,21 @@ public abstract class JooreoDao<R extends TableRecord> {
             }
         }
 
-        List<Condition> filterBy = getFilterFields(ops);
-        List<Condition> existsConditions = Jooreo.getExistConditions(clazz, dsl, table, ops);
-        List<SortField<?>> orderBy = getSortFields(ops);
+        final List<Condition> conditions = new ArrayList<>(getFilterFields(ops));
+        Jooreo.notDeletedCondition(table).ifPresent(conditions::add);
+        conditions.addAll(Jooreo.getExistConditions(clazz, dsl, table, ops));
 
-        Field<Integer> deletedField =
-                (Field<Integer>) table.fieldStream().filter(column -> column.getName().equals("deleted")).findFirst().orElse(null);
-
-        if (deletedField != null) {
-            filterBy.add(deletedField.eq(0));
-        } else {
-            Field<Boolean> isDeletedField =
-                    (Field<Boolean>) table.fieldStream().filter(column -> column.getName().equals("is_deleted")).findFirst().orElse(null);
-            if (isDeletedField != null) {
-                filterBy.add(isDeletedField.eq(false));
-            }
+        final List<SortField<?>> orderBy = new ArrayList<>(getSortFields(ops));
+        if (customSelect == null) {
+            addPrimaryKeyOrder(table, orderBy);
         }
-
-        final List<Condition> conditions = new ArrayList<>();
-        if (!filterBy.isEmpty()) {
-            conditions.addAll(filterBy);
-        }
-
-        conditions.addAll(existsConditions);
-
-        long count = dsl.fetchCount(table, conditions);
 
         selectStep.where(conditions);
 
-        if (orderBy != null && !orderBy.isEmpty()) {
+        // count is calculated on the same select (including custom select) as returned rows
+        long count = dsl.fetchCount(selectStep);
+
+        if (!orderBy.isEmpty()) {
             selectStep.orderBy(orderBy);
         }
 
@@ -157,14 +145,29 @@ public abstract class JooreoDao<R extends TableRecord> {
         return Queried.result(count, ts);
     }
 
+    /**
+     * Appends primary key fields to order by clause, so pagination is deterministic.
+     */
+    private static void addPrimaryKeyOrder(Table<?> table, List<SortField<?>> orderBy) {
+        UniqueKey<?> primaryKey = table.getPrimaryKey();
+        if (primaryKey == null) {
+            return;
+        }
+        for (TableField<?, ?> pkField : primaryKey.getFields()) {
+            boolean alreadyOrdered = orderBy.stream().anyMatch(sortField -> sortField.getName().equalsIgnoreCase(pkField.getName()));
+            if (!alreadyOrdered) {
+                orderBy.add(pkField.asc());
+            }
+        }
+    }
+
     protected List<Condition> getFilterFields(DataOperation... operations) {
 
         return Stream.of(operations)
                 .filter(operation -> operation != null && operation.getClass() == FilterOperation.class)
                 .filter(op -> {
                     String fieldName = ((FilterOperation) op).getField();
-                    String[] childField = fieldName.split("\\.");
-                    return childField.length == 1;
+                    return fieldName == null || !fieldName.contains(".");
                 })
                 .map(op -> Jooreo.buildCondition(table(), op)).collect(Collectors.toList());
     }
@@ -173,10 +176,12 @@ public abstract class JooreoDao<R extends TableRecord> {
         return Stream.of(operations)
                 .filter(operation -> operation != null && operation.getClass() == OrderByOperation.class)
                 .map(op -> {
-                    String fieldName = ((OrderByOperation) op).getField();
+                    final OrderByOperation orderOp = (OrderByOperation) op;
+                    final String fieldName = Jooreo.camelToSnake(orderOp.getField());
                     Field<?> field =
-                            table().fieldStream().filter(column -> column.getName().equalsIgnoreCase(fieldName)).findFirst().orElseThrow(() -> new UnsupportedParameterException(fieldName, ((OrderByOperation) op).isAsc() ? "asc" : "desc"));
-                    return ((OrderByOperation) op).isAsc() ? field.asc() : field.desc();
+                            table().fieldStream().filter(column -> column.getName().equalsIgnoreCase(fieldName)).findFirst()
+                                    .orElseThrow(() -> new UnsupportedParameterException(orderOp.getField(), orderOp.isAsc() ? "asc" : "desc"));
+                    return orderOp.isAsc() ? field.asc() : field.desc();
                 }).collect(Collectors.toList());
     }
 

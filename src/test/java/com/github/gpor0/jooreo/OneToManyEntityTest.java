@@ -1,5 +1,6 @@
 package com.github.gpor0.jooreo;
 
+import com.github.gpor0.jooreo.exceptions.UnsupportedParameterException;
 import com.github.gpor0.jooreo.operations.DataOperation;
 import com.github.gpor0.jooreo.operations.FilterOperation;
 import com.github.gpor0.jooreo.test.support.JooreoTest;
@@ -130,6 +131,63 @@ public class OneToManyEntityTest extends JooreoTest {
         List<ReservationRecord> reservationRecords = reservations.stream().collect(Collectors.toList());
         assertTrue(reservationRecords.stream().anyMatch(r -> "Marsha".equals(r.getCustomer().getFirstName())), "Returned reservation should contain Marsha");
         assertTrue(reservationRecords.stream().anyMatch(r -> "Seat".equals(r.getCustomer().getFirstName())), "Returned reservation should contain Seat");
+    }
+
+    @Test
+    public void shouldReturnRowsWithChildrenNeqFilter() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+        populate("Marsha", "May", "R193", "EK318", "EK312", "75C", "75D");
+
+        DataOperation childFilter = new FilterOperation("flights.seat", "NEQ", "76A");
+        Queried<ReservationRecord> reservations = reservationRepository.getPaginatedByOperations(null, null, childFilter);
+
+        assertEquals(1L, reservations.getTotalCount(), "Reservation having seat 76A should be excluded");
+        assertEquals("R193", reservations.stream().findFirst().orElseThrow().getCode());
+    }
+
+    @Test
+    public void shouldTrimListItems() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+        populate("Marsha", "May", "R193", "EK318", "EK312", "75C", "75D");
+
+        DataOperation childFilter = new FilterOperation("flights.seat", "IN", "[76A, 75C]");
+        Queried<ReservationRecord> reservations = reservationRepository.getPaginatedByOperations(null, null, childFilter);
+
+        assertEquals(2L, reservations.getTotalCount(), "List items should be trimmed");
+    }
+
+    @Test
+    public void shouldIgnoreSoftDeletedChildren() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+
+        ReservationFlightRecord seat76A = reservationFlightRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("seat", "EQ", "76A")).stream().findFirst().orElseThrow();
+        reservationFlightRepository.delete(seat76A);
+
+        assertEquals(1L, reservationFlightRepository.getAll().getTotalCount(), "getAll should not return soft deleted rows");
+        assertEquals(1L, reservationFlightRepository.getPaginatedByOperations(null, null).getTotalCount(),
+                "Paginated query should not return soft deleted rows");
+
+        assertEquals(0L, reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.seat", "EQ", "76A")).getTotalCount(), "Soft deleted child should not match");
+        assertEquals(1L, reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.seat", "NIN", "[76A]")).getTotalCount(), "Soft deleted child should not exclude parent");
+    }
+
+    @Test
+    public void shouldRejectUnknownRelationFilter() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+
+        assertThrows(UnsupportedParameterException.class, () -> reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flight.seat", "EQ", "76A")));
+        assertThrows(UnsupportedParameterException.class, () -> reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.flight.code", "EQ", "EK319")));
+        assertThrows(UnsupportedParameterException.class, () -> reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.unknown", "EQ", "EK319")));
     }
 
     @Test
