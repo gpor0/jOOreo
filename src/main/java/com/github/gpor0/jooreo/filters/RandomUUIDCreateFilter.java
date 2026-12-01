@@ -17,7 +17,8 @@ public class RandomUUIDCreateFilter extends OnInsertDefaultFilter {
     public <T extends TableRecord> int filter(DSLContext dsl, T r) {
 
         Field idField = getField(r, "id");
-        if (idField != null) {
+        //keep id provided by caller
+        if (idField != null && r.getValue(idField) == null) {
             r.setValue(idField, UUIDv7.randomUUID());
         }
 

@@ -1,5 +1,6 @@
 package com.github.gpor0.jooreo;
 
+import com.github.gpor0.jooreo.exceptions.UnsupportedParameterException;
 import com.github.gpor0.jooreo.operations.DataOperation;
 import com.github.gpor0.jooreo.operations.FilterOperation;
 import com.github.gpor0.jooreo.test.support.JooreoTest;
@@ -11,16 +12,15 @@ import com.github.gpor0.jooreo.test.support.repositories.CustomerRepository;
 import com.github.gpor0.jooreo.test.support.repositories.FlightRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationRepository;
+import jakarta.inject.Inject;
 import org.jboss.weld.junit5.EnableWeld;
 import org.junit.jupiter.api.Test;
 
-import jakarta.inject.Inject;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Author: gpor0
@@ -97,6 +97,100 @@ public class OneToManyEntityTest extends JooreoTest {
     }
 
     @Test
+    public void shouldReturnRowsWithChildrenNinFilter() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+        populate("Marsha", "May", "R193", "EK318", "EK312", "75C", "75D");
+        populate("Seat", "Without", "R193", "EK318", "EK312", null, null);
+
+        DataOperation childFilter = new FilterOperation("flights.seat", "NIN", "[76A,76B]");
+        DataOperation nameFilter = new FilterOperation("customer.firstName", "IN", "[Lauren,Marsha,Seat]");
+        //get reservation
+        Queried<ReservationRecord> reservations = reservationRepository.getPaginatedByOperations(null, null, childFilter, nameFilter);
+
+        assertNotNull(reservations, "Returned query result should not be null");
+        assertEquals(2L, reservations.getTotalCount(), "Total count of filtered result should match");
+        List<ReservationRecord> reservationRecords = reservations.stream().collect(Collectors.toList());
+        assertTrue(reservationRecords.stream().filter(r -> "Marsha".equals(r.getCustomer().getFirstName())).findFirst().isPresent(), "Returned reservation should contain Marsha");
+        assertTrue(reservationRecords.stream().filter(r -> "Seat".equals(r.getCustomer().getFirstName())).findFirst().isPresent(), "Returned reservation should contain Seat");
+    }
+
+    @Test
+    public void shouldReturnRowsWithChildrenNinicFilter() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+        populate("Marsha", "May", "R193", "EK318", "EK312", "75C", "75D");
+        populate("Seat", "Without", "R194", "EK318", "EK312", null, null);
+
+        DataOperation childFilter = new FilterOperation("flights.seat", "NINIC", "[76a,76B]");
+        //get reservation
+        Queried<ReservationRecord> reservations = reservationRepository.getPaginatedByOperations(null, null, childFilter);
+
+        assertNotNull(reservations, "Returned query result should not be null");
+        assertEquals(2L, reservations.getTotalCount(), "Total count of filtered result should match");
+        List<ReservationRecord> reservationRecords = reservations.stream().collect(Collectors.toList());
+        assertTrue(reservationRecords.stream().anyMatch(r -> "Marsha".equals(r.getCustomer().getFirstName())), "Returned reservation should contain Marsha");
+        assertTrue(reservationRecords.stream().anyMatch(r -> "Seat".equals(r.getCustomer().getFirstName())), "Returned reservation should contain Seat");
+    }
+
+    @Test
+    public void shouldReturnRowsWithChildrenNeqFilter() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+        populate("Marsha", "May", "R193", "EK318", "EK312", "75C", "75D");
+
+        DataOperation childFilter = new FilterOperation("flights.seat", "NEQ", "76A");
+        Queried<ReservationRecord> reservations = reservationRepository.getPaginatedByOperations(null, null, childFilter);
+
+        assertEquals(1L, reservations.getTotalCount(), "Reservation having seat 76A should be excluded");
+        assertEquals("R193", reservations.stream().findFirst().orElseThrow().getCode());
+    }
+
+    @Test
+    public void shouldTrimListItems() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+        populate("Marsha", "May", "R193", "EK318", "EK312", "75C", "75D");
+
+        DataOperation childFilter = new FilterOperation("flights.seat", "IN", "[76A, 75C]");
+        Queried<ReservationRecord> reservations = reservationRepository.getPaginatedByOperations(null, null, childFilter);
+
+        assertEquals(2L, reservations.getTotalCount(), "List items should be trimmed");
+    }
+
+    @Test
+    public void shouldIgnoreSoftDeletedChildren() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+
+        ReservationFlightRecord seat76A = reservationFlightRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("seat", "EQ", "76A")).stream().findFirst().orElseThrow();
+        reservationFlightRepository.delete(seat76A);
+
+        assertEquals(1L, reservationFlightRepository.getAll().getTotalCount(), "getAll should not return soft deleted rows");
+        assertEquals(1L, reservationFlightRepository.getPaginatedByOperations(null, null).getTotalCount(),
+                "Paginated query should not return soft deleted rows");
+
+        assertEquals(0L, reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.seat", "EQ", "76A")).getTotalCount(), "Soft deleted child should not match");
+        assertEquals(1L, reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.seat", "NIN", "[76A]")).getTotalCount(), "Soft deleted child should not exclude parent");
+    }
+
+    @Test
+    public void shouldRejectUnknownRelationFilter() {
+
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+
+        assertThrows(UnsupportedParameterException.class, () -> reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flight.seat", "EQ", "76A")));
+        assertThrows(UnsupportedParameterException.class, () -> reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.flight.code", "EQ", "EK319")));
+        assertThrows(UnsupportedParameterException.class, () -> reservationRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("flights.unknown", "EQ", "EK319")));
+    }
+
+    @Test
     public void shouldReturnRowsWithRecursiveFilter() {
 
         //todo support
@@ -129,17 +223,21 @@ public class OneToManyEntityTest extends JooreoTest {
             flightRepository.create(flightRecord2);
         }
 
-        ReservationFlightRecord reservationFlightRecord = new ReservationFlightRecord();
-        reservationFlightRecord.setReservationId(reservationRecord.getId());
-        reservationFlightRecord.setSeat(firstSeat);
-        reservationFlightRecord.setFlightId(flightRecord.getId());
-        reservationFlightRepository.create(reservationFlightRecord);
+        if (firstSeat != null) {
+            ReservationFlightRecord reservationFlightRecord = new ReservationFlightRecord();
+            reservationFlightRecord.setReservationId(reservationRecord.getId());
+            reservationFlightRecord.setSeat(firstSeat);
+            reservationFlightRecord.setFlightId(flightRecord.getId());
+            reservationFlightRepository.create(reservationFlightRecord);
+        }
 
-        ReservationFlightRecord reservationFlightRecord2 = new ReservationFlightRecord();
-        reservationFlightRecord2.setReservationId(reservationRecord.getId());
-        reservationFlightRecord2.setSeat(secondSeat);
-        reservationFlightRecord2.setFlightId(flightRecord2.getId());
-        reservationFlightRepository.create(reservationFlightRecord2);
+        if (secondSeat != null) {
+            ReservationFlightRecord reservationFlightRecord2 = new ReservationFlightRecord();
+            reservationFlightRecord2.setReservationId(reservationRecord.getId());
+            reservationFlightRecord2.setSeat(secondSeat);
+            reservationFlightRecord2.setFlightId(flightRecord2.getId());
+            reservationFlightRepository.create(reservationFlightRecord2);
+        }
 
         return reservationRecord.getId();
     }
