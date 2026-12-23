@@ -89,6 +89,19 @@ public abstract class JooreoDao<R extends TableRecord> {
         return null;
     }
 
+    /**
+     * Soft deleted rows are never returned by default. Override and return true to let callers of
+     * getPaginatedByOperations reach them with an explicit filter on the soft delete column, e.g. deleted:EQ:1 or
+     * isDeleted:EQ:true. Queries without such filter still return only rows that are not deleted.
+     * <p>
+     * Enable with care when filters come directly from API clients, since clients are then able to read deleted rows.
+     *
+     * @return true if explicit filter on soft delete column replaces the default soft delete condition
+     */
+    protected boolean allowDeletedFilter() {
+        return false;
+    }
+
     public Queried<R> getAll() {
         SelectWhereStep<? extends org.jooq.Record> customSelect = customSelect();
         SelectWhereStep<? extends org.jooq.Record> select = customSelect == null ? dsl.selectFrom(table()) : customSelect;
@@ -121,7 +134,9 @@ public abstract class JooreoDao<R extends TableRecord> {
         }
 
         final List<Condition> conditions = new ArrayList<>(getFilterFields(ops));
-        Jooreo.notDeletedCondition(table).ifPresent(conditions::add);
+        if (!allowDeletedFilter() || !Jooreo.hasDeletedFilter(table, ops)) {
+            Jooreo.notDeletedCondition(table).ifPresent(conditions::add);
+        }
         conditions.addAll(Jooreo.getExistConditions(clazz, dsl, table, ops));
 
         final List<SortField<?>> orderBy = new ArrayList<>(getSortFields(ops));

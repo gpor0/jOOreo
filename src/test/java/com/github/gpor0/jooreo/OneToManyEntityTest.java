@@ -11,6 +11,7 @@ import com.github.gpor0.jooreo.test.support.records.ReservationRecord;
 import com.github.gpor0.jooreo.test.support.repositories.CustomerRepository;
 import com.github.gpor0.jooreo.test.support.repositories.FlightRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightRepository;
+import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightWithDeletedRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationRepository;
 import jakarta.inject.Inject;
 import org.jboss.weld.junit5.EnableWeld;
@@ -36,6 +37,9 @@ public class OneToManyEntityTest extends JooreoTest {
 
     @Inject
     ReservationFlightRepository reservationFlightRepository;
+
+    @Inject
+    ReservationFlightWithDeletedRepository reservationFlightWithDeletedRepository;
 
     @Inject
     FlightRepository flightRepository;
@@ -178,6 +182,55 @@ public class OneToManyEntityTest extends JooreoTest {
     }
 
     @Test
+    public void shouldReturnSoftDeletedRowsWhenDeletedFilterIsAllowed() {
+
+        populateWithDeletedSeat76A();
+
+        Queried<ReservationFlightRecord> deleted = reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("deleted", "EQ", "1"));
+        assertEquals(1L, deleted.getTotalCount(), "Only soft deleted row should be returned");
+        assertEquals("76A", deleted.stream().findFirst().orElseThrow().getSeat());
+
+        assertEquals(2L, reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("deleted", "IN", "[0,1]")).getTotalCount(), "Deleted and active rows should be returned");
+
+        assertEquals(1L, reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null).getTotalCount(),
+                "Soft deleted rows should not be returned without explicit filter");
+        assertEquals(0L, reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("seat", "EQ", "76A")).getTotalCount(), "Filter on other column should not return soft deleted rows");
+    }
+
+    @Test
+    public void shouldSupportBooleanValuesInDeletedFilter() {
+
+        populateWithDeletedSeat76A();
+
+        assertEquals(List.of("76A"), seatsByFilter(FilterOperation.parse("deleted:EQ:true")));
+        assertEquals(List.of("76B"), seatsByFilter(FilterOperation.parse("deleted:EQ:false")));
+        assertEquals(List.of("76B"), seatsByFilter(FilterOperation.parse("deleted:NEQ:true")));
+        assertEquals(List.of("76A", "76B"), seatsByFilter(FilterOperation.parse("deleted:IN:[true,false]")));
+
+        assertEquals(List.of("76A"), seatsByFilter(new FilterOperation("deleted", "EQ", true)));
+        assertEquals(List.of("76B"), seatsByFilter(new FilterOperation("deleted", "EQ", false)));
+    }
+
+    private List<String> seatsByFilter(FilterOperation filter) {
+        return reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null, filter).stream()
+                .map(ReservationFlightRecord::getSeat).sorted().collect(Collectors.toList());
+    }
+
+    @Test
+    public void shouldNotReturnSoftDeletedRowsWithDeletedFilterByDefault() {
+
+        populateWithDeletedSeat76A();
+
+        assertEquals(0L, reservationFlightRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("deleted", "EQ", "1")).getTotalCount(), "Soft deleted rows should not be reachable by default");
+        assertEquals(1L, reservationFlightRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("deleted", "IN", "[0,1]")).getTotalCount(), "Only active rows should be returned by default");
+    }
+
+    @Test
     public void shouldRejectUnknownRelationFilter() {
 
         populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
@@ -195,6 +248,14 @@ public class OneToManyEntityTest extends JooreoTest {
 
         //todo support
         DataOperation childFilter = new FilterOperation("flights.flight.code", "EQ", "EK319");
+    }
+
+    private void populateWithDeletedSeat76A() {
+        populate("Lauren", "May", "R192", "EK318", "EK319", "76A", "76B");
+
+        ReservationFlightRecord seat76A = reservationFlightRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("seat", "EQ", "76A")).stream().findFirst().orElseThrow();
+        reservationFlightRepository.delete(seat76A);
     }
 
     private UUID populate(String firstName, String lastName, String reservationCode, String firstCode, String secondCode, String firstSeat,

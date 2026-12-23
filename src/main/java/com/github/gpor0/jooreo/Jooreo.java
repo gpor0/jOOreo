@@ -278,12 +278,28 @@ public class Jooreo {
      * @return condition matching rows that are not deleted, empty if table does not support soft delete
      */
     public static Optional<Condition> notDeletedCondition(Table<?> table) {
-        Optional<Field<?>> deletedField = table.fieldStream().filter(column -> column.getName().equalsIgnoreCase("deleted")).findFirst();
+        Optional<Field<?>> deletedField = findField(table, "deleted");
         if (deletedField.isPresent()) {
             return Optional.of(((Field<Integer>) deletedField.get()).eq(0));
         }
-        return table.fieldStream().filter(column -> column.getName().equalsIgnoreCase("is_deleted")).findFirst()
-                .map(f -> ((Field<Boolean>) f).eq(false));
+        return findField(table, "is_deleted").map(f -> ((Field<Boolean>) f).eq(false));
+    }
+
+    /**
+     * Checks if any filter explicitly targets the soft delete column (deleted or is_deleted) of the given table.
+     * Child filters (relation.field) are not considered.
+     *
+     * @param table      table to check
+     * @param operations array of parsed operations
+     * @return true if soft delete column is filtered explicitly
+     */
+    public static boolean hasDeletedFilter(Table<?> table, DataOperation... operations) {
+        return findField(table, "deleted").or(() -> findField(table, "is_deleted"))
+                .map(deletedField -> Stream.of(operations)
+                        .filter(FilterOperation.class::isInstance)
+                        .map(op -> ((FilterOperation) op).getField())
+                        .anyMatch(name -> name != null && !name.contains(".") && deletedField.getName().equalsIgnoreCase(camelToSnake(name))))
+                .orElse(false);
     }
 
     private static Table getTable(Class<?> recordClass, FilterOperation op) {
