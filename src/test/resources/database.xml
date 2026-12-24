@@ -167,4 +167,20 @@
         <addForeignKeyConstraint baseColumnNames="mentor_id" baseTableName="employee" constraintName="employee_mentor_fk"
                                  referencedColumnNames="id" referencedTableName="employee"/>
     </changeSet>
+    <changeSet author="test" id="changelog-1.2">
+        <createTable tableName="reservation_i18n">
+            <column name="id" type="UUID">
+                <constraints primaryKey="true"/>
+            </column>
+            <column name="language" type="VARCHAR">
+                <constraints primaryKey="true"/>
+            </column>
+            <column name="code" type="VARCHAR">
+                <constraints nullable="false"/>
+            </column>
+            <column name="deleted" type="INT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+        </createTable>
+    </changeSet>
 </databaseChangeLog>

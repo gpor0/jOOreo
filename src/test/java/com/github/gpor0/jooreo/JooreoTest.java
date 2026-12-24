@@ -106,6 +106,28 @@ public class JooreoTest {
     }
 
     @Test
+    public void convertNumbersAndBooleans() {
+        Assertions.assertEquals(1, Jooreo.convertToFieldType(SQLDataType.INTEGER, "TRUE"));
+        Assertions.assertEquals(0, Jooreo.convertToFieldType(SQLDataType.INTEGER, "false"));
+        Assertions.assertEquals(5L, Jooreo.convertToFieldType(SQLDataType.BIGINT, " 5 "));
+        Assertions.assertEquals(new java.math.BigDecimal("1.50"), Jooreo.convertToFieldType(SQLDataType.NUMERIC, "1.50"));
+        Assertions.assertEquals(org.jooq.types.UInteger.valueOf(7), Jooreo.convertToFieldType(SQLDataType.INTEGERUNSIGNED, "7"));
+        Assertions.assertEquals(org.jooq.types.UByte.valueOf(255), Jooreo.convertToFieldType(SQLDataType.TINYINTUNSIGNED, "255"));
+        Assertions.assertEquals(org.jooq.types.UShort.valueOf(7), Jooreo.convertToFieldType(SQLDataType.SMALLINTUNSIGNED, "7"));
+        Assertions.assertEquals(org.jooq.types.ULong.valueOf(7), Jooreo.convertToFieldType(SQLDataType.BIGINTUNSIGNED, "7"));
+        Assertions.assertThrows(RuntimeException.class, () -> Jooreo.convertToFieldType(SQLDataType.TINYINTUNSIGNED, "256"));
+        Assertions.assertThrows(RuntimeException.class, () -> Jooreo.convertToFieldType(SQLDataType.BIGINTUNSIGNED, "-1"));
+        Assertions.assertEquals(true, Jooreo.convertToFieldType(SQLDataType.BOOLEAN, "True"));
+        Assertions.assertEquals(false, Jooreo.convertToFieldType(SQLDataType.TINYINT.asConvertedDataType(new BooleanConverter()), "0"));
+
+        for (String invalid : new String[]{"abc", "", "1.5", "99999999999", "1e999999999", "1e-999999999", "9".repeat(500)}) {
+            Assertions.assertThrows(RuntimeException.class, () -> Jooreo.convertToFieldType(SQLDataType.INTEGER, invalid), invalid);
+        }
+        Assertions.assertThrows(RuntimeException.class, () -> Jooreo.convertToFieldType(SQLDataType.DECIMAL_INTEGER, "1e50000000"));
+        Assertions.assertThrows(RuntimeException.class, () -> Jooreo.convertToFieldType(SQLDataType.BOOLEAN, "maybe"));
+    }
+
+    @Test
     public void camelToSnakeComplex() {
         String dateCreated = Jooreo.camelToSnake("lastDateCreated");
 

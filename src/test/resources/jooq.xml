@@ -1,9 +1,13 @@
-<configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.16.0.xsd">
+<configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
     <generator>
         <name>com.github.gpor0.jooreoGen.JooreoGen</name>
         <database>
             <name>org.jooq.meta.extensions.liquibase.LiquibaseDatabase</name>
             <properties>
+                <property>
+                    <key>rootPath</key>
+                    <value>src/test/resources</value>
+                </property>
                 <property>
                     <key>scripts</key>
                     <value>database.xml</value>

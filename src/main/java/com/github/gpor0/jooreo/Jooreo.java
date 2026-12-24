@@ -10,11 +10,17 @@ import com.github.gpor0.jooreo.operations.FilterOperation;
 import org.jooq.Record;
 import org.jooq.*;
 import org.jooq.impl.DSL;
+import org.jooq.types.UByte;
+import org.jooq.types.UInteger;
+import org.jooq.types.ULong;
+import org.jooq.types.UShort;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Timestamp;
 import java.time.*;
 import java.time.format.DateTimeParseException;
@@ -44,12 +50,97 @@ public class Jooreo {
 
     private static final Pattern EPOCH_MILLIS = Pattern.compile("-?\\d+");
 
+    /**
+     * Operations working on text representation of the column, value is not converted to numeric or boolean column type.
+     */
+    private static final Set<String> TEXT_OPERATIONS = Set.of("LIKE", "LIKEIC", "EQIC", "NEQIC");
+
+    private static final int MAX_NUMBER_LENGTH = 400;
+
+    private static final int MAX_NUMBER_SCALE = 1000;
+
+    private static boolean isNumberOrBoolean(Class<?> type) {
+        return Number.class.isAssignableFrom(type) || type == Boolean.class;
+    }
+
+    private static Boolean convertBoolean(String value) {
+        switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "true":
+            case "1":
+            case "t":
+            case "y":
+            case "yes":
+            case "on":
+                return true;
+            case "false":
+            case "0":
+            case "f":
+            case "n":
+            case "no":
+            case "off":
+                return false;
+            default:
+                throw new IllegalArgumentException("Invalid boolean");
+        }
+    }
+
+    /**
+     * Strict number conversion. Size is limited, since expanding values like 1e999999999 is very expensive.
+     */
+    private static Object convertNumber(DataType<?> dataType, String rawValue) {
+        final Class<?> type = dataType.getType();
+        String value = rawValue.trim();
+        if (dataType.isInteger() && ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))) {
+            value = "true".equalsIgnoreCase(value) ? "1" : "0";
+        }
+        if (value.length() > MAX_NUMBER_LENGTH) {
+            throw new NumberFormatException("Number is too long");
+        }
+        final BigDecimal number = new BigDecimal(value);
+        if (number.scale() > MAX_NUMBER_SCALE || number.scale() < -MAX_NUMBER_SCALE) {
+            throw new NumberFormatException("Number is out of range");
+        }
+        if (type == Integer.class) {
+            return number.intValueExact();
+        } else if (type == Long.class) {
+            return number.longValueExact();
+        } else if (type == Short.class) {
+            return number.shortValueExact();
+        } else if (type == Byte.class) {
+            return number.byteValueExact();
+        } else if (type == BigInteger.class) {
+            return number.toBigIntegerExact();
+        } else if (type == BigDecimal.class) {
+            return number;
+        } else if (type == Double.class) {
+            return number.doubleValue();
+        } else if (type == Float.class) {
+            return number.floatValue();
+        }
+        final String plain = number.toPlainString();
+        if (type == UByte.class) {
+            return UByte.valueOf(plain);
+        } else if (type == UShort.class) {
+            return UShort.valueOf(plain);
+        } else if (type == UInteger.class) {
+            return UInteger.valueOf(plain);
+        } else if (type == ULong.class) {
+            return ULong.valueOf(plain);
+        }
+        // custom number type, converted by jOOQ
+        return plain;
+    }
+
     static Object convertToFieldType(DataType dataType, String value) {
         final Class<?> type = dataType.getType();
         if (dataType.isDateTime() || isTemporalType(type)) {
             return convertTemporal(type, value.trim());
         } else if (type == UUID.class) {
             return UUID.fromString(value.trim());
+        } else if (type == Boolean.class) {
+            return convertBoolean(value);
+        } else if (Number.class.isAssignableFrom(type)) {
+            return convertNumber(dataType, value);
         } else if (dataType.isInteger() && ("false".equals(value) || "true".equals(value))) {
             return Boolean.valueOf(value) ? 1 : 0;
         }
@@ -231,7 +322,8 @@ public class Jooreo {
                 return orNull(field, lowerCase(field).notIn(listValue(field, fieldName, rawValue, true)));
         }
 
-        final Object val = rawValue instanceof String ? convertValue(field, fieldName, (String) rawValue) : rawValue;
+        final boolean keepText = TEXT_OPERATIONS.contains(operation) && isNumberOrBoolean(field.getType());
+        final Object val = rawValue instanceof String && !keepText ? convertValue(field, fieldName, (String) rawValue) : rawValue;
 
         if (val instanceof String) {
             String strValue = (String) val;
@@ -340,17 +432,18 @@ public class Jooreo {
     /**
      * Builds join condition between parent table and aliased child table. Relation direction is defined by annotation:
      * {@link OneToMany} - child references parent, {@link ManyToOne} - parent references child.
+     * Keys are resolved from parentTable, columns from parentInQuery, which may be a derived table without key metadata.
      */
-    private static Condition joinCondition(Table<?> parentTable, Table<?> childTable, Table<?> childAlias, java.lang.reflect.Field relation) {
+    private static Condition joinCondition(Table<?> parentTable, Table<?> parentInQuery, Table<?> childTable, Table<?> childAlias, java.lang.reflect.Field relation) {
         final OneToMany otm = relation.getAnnotation(OneToMany.class);
         final boolean childHoldsFk = otm != null;
         final String fkColumn = childHoldsFk ? otm.childField() : relation.getAnnotation(ManyToOne.class).field();
 
         // table holding foreign key and referenced table
         final Table<?> fkTable = childHoldsFk ? childTable : parentTable;
-        final Table<?> fkTableInQuery = childHoldsFk ? childAlias : parentTable;
+        final Table<?> fkTableInQuery = childHoldsFk ? childAlias : parentInQuery;
         final Table<?> keyTable = childHoldsFk ? parentTable : childTable;
-        final Table<?> keyTableInQuery = childHoldsFk ? parentTable : childAlias;
+        final Table<?> keyTableInQuery = childHoldsFk ? parentInQuery : childAlias;
 
         final List<ForeignKey<?, ?>> references = ((List<ForeignKey<?, ?>>) (List) keyTable.getReferencesFrom(fkTable)).stream()
                 .filter(fk -> fkColumn == null || fkColumn.isEmpty()
@@ -412,10 +505,14 @@ public class Jooreo {
                                                                             Table<? extends org.jooq.Record> parentTable,
                                                                             DataOperation[] operations) {
         final List<FilterOperation> childOperations = Stream.of(operations)
-                .filter(operation -> operation != null && operation.getClass() == FilterOperation.class)
+                .filter(operation -> operation instanceof FilterOperation)
                 .map(FilterOperation.class::cast)
                 .filter(op -> op.getField() != null && op.getField().contains("."))
                 .collect(Collectors.toList());
+
+        if (childOperations.isEmpty()) {
+            return new ArrayList<>();
+        }
 
         final Map<ChildQuery, List<Condition>> childConditions = new LinkedHashMap<>();
 
@@ -440,10 +537,14 @@ public class Jooreo {
             childConditions.computeIfAbsent(childQuery, k -> new ArrayList<>()).add(buildCondition(childQuery.childAlias, childOp));
         }
 
+        // derived tables (e.g. I18nUtil) have no key metadata, use table of the record instead
+        final boolean hasKeys = parentTable.getPrimaryKey() != null || !parentTable.getReferences().isEmpty();
+        final Table<?> parentKeyTable = hasKeys ? parentTable : getTable(clazz, childOperations.get(0));
+
         return childConditions.entrySet().stream().map(e -> {
             final ChildQuery childQuery = e.getKey();
             final List<Condition> conditions = new ArrayList<>(e.getValue());
-            conditions.add(joinCondition(parentTable, childQuery.childTable, childQuery.childAlias, childQuery.relation));
+            conditions.add(joinCondition(parentKeyTable, parentTable, childQuery.childTable, childQuery.childAlias, childQuery.relation));
             notDeletedCondition(childQuery.childAlias).ifPresent(conditions::add);
 
             SelectConditionStep<Record1<Integer>> subSelect = dsl.selectOne().from(childQuery.childAlias).where(conditions);

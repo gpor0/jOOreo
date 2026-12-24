@@ -5,6 +5,7 @@ import com.github.gpor0.jooreo.annotations.OnDeleteFilter;
 import com.github.gpor0.jooreo.annotations.OnInsertFilter;
 import com.github.gpor0.jooreo.annotations.OnUpdateFilter;
 import com.github.gpor0.jooreo.dao.record.JooreoRecord;
+import com.github.gpor0.jooreo.exceptions.ParameterSyntaxException;
 import com.github.gpor0.jooreo.exceptions.UnsupportedParameterException;
 import com.github.gpor0.jooreo.filters.defaults.OnDeleteDefaultFilter;
 import com.github.gpor0.jooreo.filters.defaults.OnInsertDefaultFilter;
@@ -24,7 +25,10 @@ import java.lang.reflect.ParameterizedType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -32,6 +36,8 @@ import java.util.stream.Stream;
  * Author: gpor0
  */
 public abstract class JooreoDao<R extends TableRecord> {
+
+    private static final Pattern WILDCARDS = Pattern.compile("[*%]+");
 
     @Inject
     protected RequestContextProxy user;
@@ -85,6 +91,10 @@ public abstract class JooreoDao<R extends TableRecord> {
         return table;
     }
 
+    /**
+     * Override to query a custom select instead of table(). Select should contain primary key of the table, otherwise
+     * order of rows (and pagination) is not deterministic unless caller sorts by unique field.
+     */
     public SelectWhereStep<? extends org.jooq.Record> customSelect() {
         return null;
     }
@@ -102,6 +112,61 @@ public abstract class JooreoDao<R extends TableRecord> {
         return false;
     }
 
+    /**
+     * Fields that may be used in filters passed as operations to getPaginatedByOperations. Child fields are listed with
+     * relation name, e.g. Set.of("firstName", "flights.seat"). All other fields are rejected with
+     * {@link UnsupportedParameterException}.
+     * <p>
+     * All fields are allowed by default (null). Override when operations come from API clients, otherwise clients are able
+     * to guess values of columns that are never returned. Server side conditions passed as additionalOperations are not
+     * restricted.
+     *
+     * @return allowed fields or null to allow all fields
+     */
+    protected Set<String> filterableFields() {
+        return null;
+    }
+
+    /**
+     * Fields that may be used for sorting, same rules as for {@link #filterableFields()} apply.
+     *
+     * @return allowed fields or null to allow all fields, same as filterable fields by default
+     */
+    protected Set<String> sortableFields() {
+        return filterableFields();
+    }
+
+    /**
+     * @return maximum accepted limit in getPaginatedByOperations, larger limits are rejected
+     */
+    protected int maxPageSize() {
+        return 1000;
+    }
+
+    /**
+     * @return maximum number of filters and sort fields in operations, additionalOperations are not limited
+     */
+    protected int maxOperations() {
+        return 50;
+    }
+
+    /**
+     * @return maximum number of items in text list value ([a,b,c]) in operations, additionalOperations are not limited
+     */
+    protected int maxListItems() {
+        return 1000;
+    }
+
+    /**
+     * @return maximum number of wildcards in LIKE and LIKEIC value in operations, additionalOperations are not limited
+     */
+    protected int maxWildcards() {
+        return 5;
+    }
+
+    /**
+     * Returns all rows without limit. Use getPaginatedByOperations for tables that may grow large.
+     */
     public Queried<R> getAll() {
         SelectWhereStep<? extends org.jooq.Record> customSelect = customSelect();
         SelectWhereStep<? extends org.jooq.Record> select = customSelect == null ? dsl.selectFrom(table()) : customSelect;
@@ -118,7 +183,22 @@ public abstract class JooreoDao<R extends TableRecord> {
         return getPaginatedByOperations(offset, limit, operations, null);
     }
 
+    /**
+     * @param offset               first row, 0 by default
+     * @param limit                page size, 20 by default, see {@link #maxPageSize()}
+     * @param operations           filters and sorting requested by the client, restricted by {@link #filterableFields()},
+     *                             {@link #sortableFields()} and limits
+     * @param additionalOperations trusted operations added by the server, not restricted
+     */
     public Queried<R> getPaginatedByOperations(Integer offset, Integer limit, DataOperation[] operations, DataOperation... additionalOperations) {
+
+        if (offset != null && offset < 0) {
+            throw new ParameterSyntaxException("offset", offset);
+        }
+        if (limit != null && (limit < 0 || limit > maxPageSize())) {
+            throw new ParameterSyntaxException("limit", limit);
+        }
+        validateOperations(operations);
 
         final Table<? extends org.jooq.Record> table = table();
         final SelectWhereStep<? extends org.jooq.Record> customSelect = customSelect();
@@ -140,9 +220,7 @@ public abstract class JooreoDao<R extends TableRecord> {
         conditions.addAll(Jooreo.getExistConditions(clazz, dsl, table, ops));
 
         final List<SortField<?>> orderBy = new ArrayList<>(getSortFields(ops));
-        if (customSelect == null) {
-            addPrimaryKeyOrder(table, orderBy);
-        }
+        addPrimaryKeyOrder(table, customSelect, orderBy);
 
         selectStep.where(conditions);
 
@@ -154,32 +232,122 @@ public abstract class JooreoDao<R extends TableRecord> {
         }
 
         final Stream<R> ts = selectStep
-                .limit(offset == null ? 0 : offset, limit == null ? 20 : limit).fetch(toRecord())
+                .limit(offset == null ? 0 : offset, limit == null ? Math.min(20, maxPageSize()) : limit).fetch(toRecord())
                 .stream();
 
         return Queried.result(count, ts);
     }
 
     /**
-     * Appends primary key fields to order by clause, so pagination is deterministic.
+     * Rejects client operations on fields that are not allowed and operations that are too expensive.
      */
-    private static void addPrimaryKeyOrder(Table<?> table, List<SortField<?>> orderBy) {
-        UniqueKey<?> primaryKey = table.getPrimaryKey();
+    private void validateOperations(DataOperation[] operations) {
+        if (operations == null) {
+            return;
+        }
+        if (operations.length > maxOperations()) {
+            throw new ParameterSyntaxException("filter", "more than " + maxOperations() + " operations");
+        }
+
+        final Set<String> filterable = normalize(filterableFields());
+        final Set<String> sortable = normalize(sortableFields());
+
+        for (DataOperation operation : operations) {
+            if (operation instanceof FilterOperation) {
+                final FilterOperation filter = (FilterOperation) operation;
+                checkAllowed(filterable, filter.getField());
+                checkValueSize(filter);
+            } else if (operation instanceof OrderByOperation) {
+                checkAllowed(sortable, ((OrderByOperation) operation).getField());
+            }
+        }
+    }
+
+    private static Set<String> normalize(Set<String> fields) {
+        return fields == null ? null : fields.stream().map(Jooreo::camelToSnake).collect(Collectors.toSet());
+    }
+
+    private static void checkAllowed(Set<String> allowed, String field) {
+        // missing field name is rejected later as syntax error
+        if (allowed != null && field != null && !allowed.contains(Jooreo.camelToSnake(field))) {
+            throw new UnsupportedParameterException(field);
+        }
+    }
+
+    private void checkValueSize(FilterOperation filter) {
+        if (filter.getOperation() == null || !(filter.getValue() instanceof String)) {
+            return;
+        }
+        final String value = (String) filter.getValue();
+        switch (filter.getOperation().toUpperCase(Locale.ROOT)) {
+            case "IN":
+            case "NIN":
+            case "INIC":
+            case "NINIC":
+                if (value.chars().filter(c -> c == ',').count() >= maxListItems()) {
+                    throw new ParameterSyntaxException(filter.getField(), "more than " + maxListItems() + " items");
+                }
+                break;
+            case "LIKE":
+            case "LIKEIC":
+                if (WILDCARDS.matcher(value).results().count() > maxWildcards()) {
+                    throw new ParameterSyntaxException(filter.getField(), "more than " + maxWildcards() + " wildcards");
+                }
+                break;
+            default:
+        }
+    }
+
+    /**
+     * Appends primary key fields to order by clause, so pagination is deterministic. Key of the record table is used for
+     * derived tables, which have no key metadata. Custom select is ordered only by key fields it contains.
+     */
+    private void addPrimaryKeyOrder(Table<?> table, Select<?> customSelect, List<SortField<?>> orderBy) {
+        UniqueKey<?> primaryKey = table.getPrimaryKey() != null ? table.getPrimaryKey() : this.table.getPrimaryKey();
         if (primaryKey == null) {
             return;
         }
         for (TableField<?, ?> pkField : primaryKey.getFields()) {
             boolean alreadyOrdered = orderBy.stream().anyMatch(sortField -> sortField.getName().equalsIgnoreCase(pkField.getName()));
             if (!alreadyOrdered) {
-                orderBy.add(pkField.asc());
+                findKeyField(table, customSelect, pkField).ifPresent(field -> orderBy.add(field.asc()));
             }
         }
     }
 
+    private static Optional<Field<?>> findKeyField(Table<?> table, Select<?> customSelect, TableField<?, ?> pkField) {
+        if (customSelect == null) {
+            return table.fieldStream().filter(field -> field.getName().equalsIgnoreCase(pkField.getName())).findFirst();
+        }
+        final List<Field<?>> selected = selectedFields(customSelect)
+                .filter(field -> field.getName().equalsIgnoreCase(pkField.getName())).collect(Collectors.toList());
+        // joined tables may have key column with the same name
+        return selected.stream().filter(pkField::equals).findFirst()
+                .or(() -> selected.size() == 1 ? Optional.of(selected.get(0)) : Optional.empty());
+    }
+
+    private static Stream<Field<?>> selectedFields(Select<?> select) {
+        final List<Field<?>> fields = new ArrayList<>();
+        select.$select().forEach(selected -> {
+            if (selected instanceof Field) {
+                fields.add((Field<?>) selected);
+            }
+        });
+        // select without explicit fields returns all fields of its tables
+        return select.$select().isEmpty() ? select.$from().stream().flatMap(from -> from.fieldStream()) : fields.stream();
+    }
+
     protected List<Condition> getFilterFields(DataOperation... operations) {
 
+        // ignoring unknown operation could return rows that caller wanted to filter out
+        Stream.of(operations)
+                .filter(operation -> operation != null && !(operation instanceof FilterOperation) && !(operation instanceof OrderByOperation))
+                .findFirst().ifPresent(operation -> {
+                    throw new IllegalArgumentException("Unsupported operation " + operation.getClass().getName());
+                });
+
         return Stream.of(operations)
-                .filter(operation -> operation != null && operation.getClass() == FilterOperation.class)
+                .filter(operation -> operation instanceof FilterOperation)
                 .filter(op -> {
                     String fieldName = ((FilterOperation) op).getField();
                     return fieldName == null || !fieldName.contains(".");
@@ -189,7 +357,7 @@ public abstract class JooreoDao<R extends TableRecord> {
 
     protected List<SortField<?>> getSortFields(DataOperation... operations) {
         return Stream.of(operations)
-                .filter(operation -> operation != null && operation.getClass() == OrderByOperation.class)
+                .filter(operation -> operation instanceof OrderByOperation)
                 .map(op -> {
                     final OrderByOperation orderOp = (OrderByOperation) op;
                     final String fieldName = Jooreo.camelToSnake(orderOp.getField());
