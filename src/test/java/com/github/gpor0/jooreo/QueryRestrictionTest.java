@@ -11,7 +11,7 @@ import com.github.gpor0.jooreo.test.support.records.ReservationRecord;
 import com.github.gpor0.jooreo.test.support.repositories.CustomerRepository;
 import com.github.gpor0.jooreo.test.support.repositories.CustomerSelectAllRepository;
 import com.github.gpor0.jooreo.test.support.repositories.CustomerWithReservationRepository;
-import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightWithDeletedRepository;
+import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationRepository;
 import com.github.gpor0.jooreo.test.support.repositories.RestrictedReservationRepository;
 import com.github.gpor0.jooreo.test.support.repositories.TranslatedReservationRepository;
@@ -54,7 +54,7 @@ public class QueryRestrictionTest extends JooreoTest {
     TranslatedReservationRepository translatedRepository;
 
     @Inject
-    ReservationFlightWithDeletedRepository flightWithDeletedRepository;
+    ReservationFlightRepository flightRepository;
 
     /**
      * Server side condition implemented as subclass.
@@ -123,7 +123,7 @@ public class QueryRestrictionTest extends JooreoTest {
         createFlight(createReservations("A").get(0), "1A", 0);
         createFlight(createReservations("B").get(0), "1B", 1);
 
-        assertEquals(List.of("1A"), flightWithDeletedRepository.getPaginatedByOperations(null, null,
+        assertEquals(List.of("1A"), flightRepository.getPaginatedByOperations(null, null,
                 new FilterOperation("deleted", "EQ", "0") {
                 }).stream().map(r -> r.getSeat()).collect(Collectors.toList()));
     }

@@ -11,7 +11,7 @@ import com.github.gpor0.jooreo.test.support.records.ReservationRecord;
 import com.github.gpor0.jooreo.test.support.repositories.CustomerRepository;
 import com.github.gpor0.jooreo.test.support.repositories.FlightRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightRepository;
-import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightWithDeletedRepository;
+import com.github.gpor0.jooreo.test.support.repositories.ReservationFlightNoDeleteFilterRepository;
 import com.github.gpor0.jooreo.test.support.repositories.ReservationRepository;
 import jakarta.inject.Inject;
 import org.jboss.weld.junit5.EnableWeld;
@@ -39,7 +39,7 @@ public class OneToManyEntityTest extends JooreoTest {
     ReservationFlightRepository reservationFlightRepository;
 
     @Inject
-    ReservationFlightWithDeletedRepository reservationFlightWithDeletedRepository;
+    ReservationFlightNoDeleteFilterRepository reservationFlightNoDeleteFilterRepository;
 
     @Inject
     FlightRepository flightRepository;
@@ -182,21 +182,21 @@ public class OneToManyEntityTest extends JooreoTest {
     }
 
     @Test
-    public void shouldReturnSoftDeletedRowsWhenDeletedFilterIsAllowed() {
+    public void shouldReturnSoftDeletedRowsWithDeletedFilter() {
 
         populateWithDeletedSeat76A();
 
-        Queried<ReservationFlightRecord> deleted = reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null,
+        Queried<ReservationFlightRecord> deleted = reservationFlightRepository.getPaginatedByOperations(null, null,
                 new FilterOperation("deleted", "EQ", "1"));
         assertEquals(1L, deleted.getTotalCount(), "Only soft deleted row should be returned");
         assertEquals("76A", deleted.stream().findFirst().orElseThrow().getSeat());
 
-        assertEquals(2L, reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null,
+        assertEquals(2L, reservationFlightRepository.getPaginatedByOperations(null, null,
                 new FilterOperation("deleted", "IN", "[0,1]")).getTotalCount(), "Deleted and active rows should be returned");
 
-        assertEquals(1L, reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null).getTotalCount(),
+        assertEquals(1L, reservationFlightRepository.getPaginatedByOperations(null, null).getTotalCount(),
                 "Soft deleted rows should not be returned without explicit filter");
-        assertEquals(0L, reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null,
+        assertEquals(0L, reservationFlightRepository.getPaginatedByOperations(null, null,
                 new FilterOperation("seat", "EQ", "76A")).getTotalCount(), "Filter on other column should not return soft deleted rows");
     }
 
@@ -215,19 +215,19 @@ public class OneToManyEntityTest extends JooreoTest {
     }
 
     private List<String> seatsByFilter(FilterOperation filter) {
-        return reservationFlightWithDeletedRepository.getPaginatedByOperations(null, null, filter).stream()
+        return reservationFlightRepository.getPaginatedByOperations(null, null, filter).stream()
                 .map(ReservationFlightRecord::getSeat).sorted().collect(Collectors.toList());
     }
 
     @Test
-    public void shouldNotReturnSoftDeletedRowsWithDeletedFilterByDefault() {
+    public void shouldNotReturnSoftDeletedRowsWithoutShallowDeleteFilterAnnotation() {
 
         populateWithDeletedSeat76A();
 
-        assertEquals(0L, reservationFlightRepository.getPaginatedByOperations(null, null,
-                new FilterOperation("deleted", "EQ", "1")).getTotalCount(), "Soft deleted rows should not be reachable by default");
-        assertEquals(1L, reservationFlightRepository.getPaginatedByOperations(null, null,
-                new FilterOperation("deleted", "IN", "[0,1]")).getTotalCount(), "Only active rows should be returned by default");
+        assertEquals(0L, reservationFlightNoDeleteFilterRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("deleted", "EQ", "1")).getTotalCount(), "Soft deleted rows should not be reachable without annotation");
+        assertEquals(1L, reservationFlightNoDeleteFilterRepository.getPaginatedByOperations(null, null,
+                new FilterOperation("deleted", "IN", "[0,1]")).getTotalCount(), "Only active rows should be returned without annotation");
     }
 
     @Test

@@ -7,6 +7,7 @@ import com.github.gpor0.jooreo.annotations.OnUpdateFilter;
 import com.github.gpor0.jooreo.dao.record.JooreoRecord;
 import com.github.gpor0.jooreo.exceptions.ParameterSyntaxException;
 import com.github.gpor0.jooreo.exceptions.UnsupportedParameterException;
+import com.github.gpor0.jooreo.filters.ShallowDeleteFilter;
 import com.github.gpor0.jooreo.filters.defaults.OnDeleteDefaultFilter;
 import com.github.gpor0.jooreo.filters.defaults.OnInsertDefaultFilter;
 import com.github.gpor0.jooreo.filters.defaults.OnUpdateDefaultFilter;
@@ -100,16 +101,13 @@ public abstract class JooreoDao<R extends TableRecord> {
     }
 
     /**
-     * Soft deleted rows are never returned by default. Override and return true to let callers of
-     * getPaginatedByOperations reach them with an explicit filter on the soft delete column, e.g. deleted:EQ:1 or
-     * isDeleted:EQ:true. Queries without such filter still return only rows that are not deleted.
-     * <p>
-     * Enable with care when filters come directly from API clients, since clients are then able to read deleted rows.
-     *
-     * @return true if explicit filter on soft delete column replaces the default soft delete condition
+     * Records annotated with OnDeleteFilter using {@link ShallowDeleteFilter} (or its subclass) can be queried with an
+     * explicit filter on the soft delete column, e.g. deleted:EQ:1 or isDeleted:EQ:true. Queries without such filter
+     * still return only rows that are not deleted.
      */
-    protected boolean allowDeletedFilter() {
-        return false;
+    private boolean isShallowDeleteRecord() {
+        final OnDeleteFilter onDeleteFilter = clazz.getAnnotation(OnDeleteFilter.class);
+        return onDeleteFilter != null && ShallowDeleteFilter.class.isAssignableFrom(onDeleteFilter.value());
     }
 
     /**
@@ -214,7 +212,7 @@ public abstract class JooreoDao<R extends TableRecord> {
         }
 
         final List<Condition> conditions = new ArrayList<>(getFilterFields(ops));
-        if (!allowDeletedFilter() || !Jooreo.hasDeletedFilter(table, ops)) {
+        if (!isShallowDeleteRecord() || !Jooreo.hasDeletedFilter(table, ops)) {
             Jooreo.notDeletedCondition(table).ifPresent(conditions::add);
         }
         conditions.addAll(Jooreo.getExistConditions(clazz, dsl, table, ops));
